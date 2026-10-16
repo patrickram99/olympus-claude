@@ -11,7 +11,9 @@ Por producto, en la ventana [desde, hasta) (default últimos --periodo días):
                    (delta de los contadores acumulativos, negativos clampados a 0),
                    contestadas + no contestadas. Proxy de TIEMPO DE ASESOR.
   - Llam/Venta   : llamadas por matrícula — esfuerzo por venta (menos = mejor).
-  - CobrPEN      : dinero efectivamente cobrado de las ventas de la ventana (PEN).
+  - CobrPEN      : dinero efectivamente cobrado de las ventas de la ventana (PEN),
+                   con safeguard --max-cuota (pagos > tope en oportunidades NO
+                   corporativas excluidos; ventas corporativas exentas).
   - ComprPEN     : dinero comprometido de esas ventas (PEN).
   - Cobr/Llam    : PEN cobrado por llamada — dinero por unidad de esfuerzo (más = mejor).
   - Ticket       : CobrPEN / Venta.
@@ -82,6 +84,7 @@ def main():
                     help="Criterio de orden de la tabla (default score)")
     ap.add_argument("--usd-pen", type=float, help="Override USD->PEN (solo aplica con --moneda pen)")
     cli.add_moneda(ap)
+    cli.add_max_cuota(ap)
     ap.add_argument("--fmt", choices=["table", "csv", "json"], default="table")
     ap.add_argument("-o", "--output")
     args = ap.parse_args()
@@ -102,7 +105,10 @@ def main():
         # Acepta Id numérico o CodigoLanzamiento; se resuelve todo a Id interno.
         ids = {cli.resolver_producto(x.strip())["Id"] for x in args.ids.split(",") if x.strip()}
 
-    ventas_rows = db.query(queries.SQL_PROGRAMAS_TOP_VENTAS, [desde, hasta])
+    mc = queries.max_cuota_efectiva(args.max_cuota)
+    ventas_rows = db.query(queries.sql_programas_top_ventas(mc), [desde, hasta])
+    anom = db.query_one(queries.sql_pagos_anomalos_ventas_ventana(mc), [desde, hasta]) or {}
+    n_anom, usd_anom = int(anom.get("N") or 0), float(anom.get("MontoUSD") or 0)
     if ids is not None:
         ventas_rows = [r for r in ventas_rows if int(r["Id"]) in ids]
     llam_rows = db.query(SQL_LLAMADAS_POR_PRODUCTO, [desde, hasta])
@@ -179,6 +185,7 @@ def main():
         "",
         f">>> PERFORMANCE DE PROGRAMAS · ventana [{desde} -> {hasta})  ·  moneda={suf}{cambio}",
         f">>> Programas con venta: {len(rows)}  ·  elegibles para score (V>={args.min_ventas}): {len(elig)}  ·  orden: {args.orden}",
+        cli.nota_safeguard(mc, n_anom, usd_anom, "pagos de las ventas de la ventana"),
         f">>> Totales ventana: {tot_vtas:,} ventas · {tot_llam:,} llamadas · {tot_cobr:,.0f} {suf} cobrados "
         f"· {tot_llam/tot_vtas:,.1f} llam/venta global" if tot_vtas else "",
         "",

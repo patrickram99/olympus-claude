@@ -15,6 +15,12 @@ docente_usd = 1440.0        # costo docente por curso
 # Inicio de los datos de ventas en el CRM. Personal.FechaIngreso pre-CRM se
 # trunca a esta fecha en análisis TTFS/cohort/ramp-up ("sales mode").
 sales_data_start = "2026-01-01"
+# Safeguard de pagos (--max-cuota en todos los scripts que suman cobrado): un
+# CobranzaPago.Monto mayor a este tope (USD) en una oportunidad NO corporativa es
+# un error de registro y se excluye del cobrado. En ventas corporativas (varios
+# alumnos en un solo pago; marca 'Corporativo' en HistorialEstado.Observaciones)
+# el tope NO aplica — ahí cuotas de 1,500-4,200 USD son legítimas. 0 = desactivar.
+max_cuota_usd = 1500.0
 
 [salida]
 # Moneda por defecto de TODOS los reportes de dinero (decisión PM 2026-07-07).

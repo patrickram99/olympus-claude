@@ -17,6 +17,10 @@ P&L/margen usar producto_pnl.py (pide CPL y docente al usuario).
   running totals), sumado sobre todas las oportunidades del curso.
 - Ingresos = cohorte all-time del curso: comprometido (CobranzaPlan.Total de
   las matriculadas) y cobrado (CobranzaPago). USD por defecto (--moneda pen).
+  El cobrado aplica el safeguard --max-cuota (pagos > tope en oportunidades NO
+  corporativas = error de registro, excluidos y reportados); las ventas
+  corporativas (varios alumnos en una oportunidad) están exentas y se cuentan
+  aparte en "Ventas corporativas".
 - FechaInicio: la de adm.Producto; si es NULL se infiere del sufijo MMYYN del
   CodigoLanzamiento (p.ej. ...07261 -> 2026-07) y se marca como inferida.
 
@@ -105,12 +109,14 @@ def main():
     ap.add_argument("--usd-pen", type=float,
                     help="Tipo de cambio USD->PEN (default: config.toml). Solo aplica con --moneda pen.")
     cli.add_moneda(ap)
+    cli.add_max_cuota(ap)
     ap.add_argument("--fmt", choices=["table", "csv", "json"], default="table")
     ap.add_argument("-o", "--output")
     args = ap.parse_args()
 
     usd_pen = args.usd_pen if args.usd_pen is not None else CostParams.from_env().usd_pen
     factor, suf = cli.factor_moneda(args.moneda, usd_pen)
+    mc = queries.max_cuota_efectiva(args.max_cuota)
 
     prod = cli.resolver_producto(args.producto)
     pid = prod["Id"]
@@ -118,8 +124,13 @@ def main():
     ficha = db.query_one(SQL_FICHA, [pid])
     capta = db.query_one(SQL_CAPTACION, [pid]) or {}
     llam = db.query_one(SQL_LLAMADAS, [pid]) or {}
-    kpis = db.query_one(queries.SQL_PRODUCT_KPIS, [pid] * 7) or {}
+    kpis = db.query_one(queries.sql_product_kpis(mc), [pid] * 7) or {}
     funnel = db.query(queries.SQL_FUNNEL_ESTADO_ACTUAL, [pid, pid])
+    # safeguard de pagos: qué se excluyó del cobrado de este curso (corporativos exentos)
+    anom = db.query_one(queries.sql_pagos_anomalos_producto(mc), [pid]) or {}
+    n_anom, usd_anom = int(anom.get("N") or 0), float(anom.get("MontoUSD") or 0)
+    corp = db.query_one(queries.SQL_CORPORATIVAS_POR_PRODUCTO, [pid]) or {}
+    n_corp = int(corp.get("Corporativas") or 0)
 
     counts = {int(r["IdEstado"]): int(r["N"]) for r in funnel}
     total = sum(counts.values())
@@ -137,7 +148,8 @@ def main():
           file=sys.stderr)
     print(f">>> Estado catálogo: {ficha['EstadoCatalogo'] or ficha['EstadoProductoTipoId']}"
           f" · Desarrollador: {ficha['Desarrollador'] or '(sin encargado)'}"
-          f" · Inicio: {fecha_inicio(ficha)}\n", file=sys.stderr)
+          f" · Inicio: {fecha_inicio(ficha)}", file=sys.stderr)
+    print(cli.nota_safeguard(mc, n_anom, usd_anom, "pagos del curso") + "\n", file=sys.stderr)
 
     def pct(n: int, d: int) -> float | str:
         return round(n / d * 100, 2) if d else "—"
@@ -166,7 +178,12 @@ def main():
         {"Seccion": "Ingresos", "Metric": f"Comprometido {suf}", "Valor": round(compr * factor, 2)},
         {"Seccion": "Ingresos", "Metric": f"Cobrado {suf}", "Valor": round(cobr * factor, 2)},
         {"Seccion": "Ingresos", "Metric": "% Cobrado", "Valor": pct(cobr, compr) if compr else "—"},
+        # oportunidades matriculadas con marca corporativa: 1 fila = varios alumnos
+        {"Seccion": "Ingresos", "Metric": "Ventas corporativas (oportunidades)", "Valor": n_corp},
     ]
+    if n_anom:
+        rows.append({"Seccion": "Ingresos", "Metric": "Pagos excluidos por safeguard",
+                     "Valor": f"{n_anom} ({usd_anom:,.2f} USD)"})
     output(rows, fmt=args.fmt, out_path=args.output)
 
     if total == 0:

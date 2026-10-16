@@ -139,13 +139,19 @@ GROUP BY q.IdPersonal;
 ```
 
 ```sql
--- Cobrado (CobranzaPago.Monto)
+-- Cobrado (CobranzaPago.Monto) con safeguard de pagos: pagos > 1500 USD en
+-- oportunidades NO corporativas son errores de registro (P20); las corporativas
+-- (marca 'Corporativo' en HistorialEstado.Observaciones) están exentas.
 SELECT he.IdPersonal, SUM(pago.Monto) AS Cobrado
 FROM adm.HistorialEstado he
 INNER JOIN adm.CobranzaPlan cp ON cp.IdOportunidad = he.IdOportunidad AND cp.Estado = 1
 INNER JOIN adm.CobranzaPago pago ON pago.IdCobranzaPlan = cp.Id AND pago.Estado = 1
 WHERE he.Estado = 1 AND he.IdEstado = 3 AND he.IdPersonal IS NOT NULL
   AND he.FechaCreacion >= DATEADD(day, -{periodo}, CAST(GETDATE() AS date))
+  AND (pago.Monto <= 1500
+       OR EXISTS (SELECT 1 FROM adm.HistorialEstado hc
+                  WHERE hc.IdOportunidad = he.IdOportunidad AND hc.Estado = 1
+                    AND hc.Observaciones LIKE '%orporativo%'))
 GROUP BY he.IdPersonal;
 ```
 
@@ -374,7 +380,12 @@ SELECT
      FROM adm.CobranzaPago pago
      INNER JOIN adm.CobranzaPlan cp ON cp.Id = pago.IdCobranzaPlan
      INNER JOIN adm.Oportunidad o ON o.Id = cp.IdOportunidad
-     WHERE o.IdProducto = {producto_id} AND o.Estado = 1 AND cp.Estado = 1 AND pago.Estado = 1) AS MontoCobradoUSD;
+     WHERE o.IdProducto = {producto_id} AND o.Estado = 1 AND cp.Estado = 1 AND pago.Estado = 1
+       -- safeguard de pagos (P20): tope 1500 USD salvo oportunidades corporativas
+       AND (pago.Monto <= 1500
+            OR EXISTS (SELECT 1 FROM adm.HistorialEstado hc
+                       WHERE hc.IdOportunidad = o.Id AND hc.Estado = 1
+                         AND hc.Observaciones LIKE '%orporativo%'))) AS MontoCobradoUSD;
 ```
 
 If this composite query times out via the MCP, split into 5 separate queries and combine results in the client.

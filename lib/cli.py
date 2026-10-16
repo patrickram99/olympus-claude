@@ -55,6 +55,46 @@ def add_moneda(ap: argparse.ArgumentParser) -> None:
                     help=f"Moneda de los montos (default: {default}, ver config.toml)")
 
 
+def add_max_cuota(ap: argparse.ArgumentParser) -> None:
+    """
+    Registra --max-cuota, el safeguard de pagos compartido por TODOS los scripts
+    que suman CobranzaPago.Monto. Default: config.toml [datos].max_cuota_usd
+    (override .env MAX_CUOTA_USD). Un pago mayor al tope en una oportunidad NO
+    corporativa es un error de registro y se excluye del cobrado; en ventas
+    corporativas (varios alumnos en un solo pago; marca 'Corporativo' en
+    HistorialEstado.Observaciones) el tope NO aplica. 0 desactiva el safeguard.
+    El script debe pasar args.max_cuota a los builders de lib.queries
+    (sql_product_kpis, sql_cobranza_cobrada, …) y reportar lo excluido con
+    nota_safeguard().
+    """
+    from . import config
+    default = config.get_float("datos", "max_cuota_usd", "MAX_CUOTA_USD", 1500.0)
+    ap.add_argument("--max-cuota", type=float, default=default,
+                    help=(f"Safeguard de pagos (default {default:,.0f} USD, config.toml): un "
+                          "CobranzaPago.Monto mayor al tope se trata como error de registro y se "
+                          "EXCLUYE del cobrado, SALVO en oportunidades corporativas (varios alumnos "
+                          "en un solo pago; marca 'Corporativo' en el historial), donde el tope no "
+                          "aplica. Lo excluido se reporta en stderr. 0 = desactivar."))
+
+
+def nota_safeguard(max_cuota: float, n_anom: int, usd_anom: float, scope: str = "") -> str:
+    """
+    Línea estándar (stderr) con lo que el safeguard de pagos excluyó en el scope
+    del reporte, o que está desactivado. Siempre aclara que los pagos corporativos
+    grandes NO se excluyen, para que nadie los confunda con errores.
+    """
+    sc = f" · scope: {scope}" if scope else ""
+    if max_cuota <= 0:
+        return ">>> Safeguard --max-cuota DESACTIVADO: se incluyen pagos de cualquier monto."
+    if n_anom:
+        return (f">>> SAFEGUARD --max-cuota {max_cuota:,.0f} USD{sc}: se EXCLUYERON {n_anom} pago(s) "
+                f"anómalo(s) por {usd_anom:,.2f} USD (pagos mayores al tope en oportunidades NO "
+                f"corporativas = error de registro; corregir en la BD). Los pagos corporativos "
+                f"(varios alumnos en un solo pago) NO se excluyen.")
+    return (f">>> Safeguard --max-cuota {max_cuota:,.0f} USD activo{sc}: 0 pagos anómalos "
+            f"(los pagos corporativos grandes se conservan).")
+
+
 def factor_moneda(moneda: str, usd_pen: float) -> tuple[float, str]:
     """(multiplicador sobre montos USD de la BD, sufijo de columna 'USD'/'PEN')."""
     if moneda == "pen":

@@ -25,6 +25,7 @@ def main():
     ap.add_argument("--jornada", type=int, choices=[31, 32], help="Filtrar jornada")
     ap.add_argument("--top", type=cli.top_type, default=20, help="N asesores a mostrar (default 20)")
     ap.add_argument("--bottom", action="store_true", help="Mostrar bottom en vez de top")
+    cli.add_max_cuota(ap)
     ap.add_argument("-o", "--output", help="Archivo de salida")
     ap.add_argument("--fmt", choices=["table", "csv", "json"], default="table")
     args = ap.parse_args()
@@ -36,7 +37,13 @@ def main():
     matric = {r["IdPersonal"]: r["Matriculas"] for r in db.query(queries.SQL_MATRICULAS_POR_ASESOR, [p])}
     llamadas = {r["IdPersonal"]: r for r in db.query(queries.SQL_LLAMADAS_POR_ASESOR, [p])}
     comprometido = {r["IdPersonal"]: float(r["ComprometidoUSD"] or 0) for r in db.query(queries.SQL_COBRANZA_COMPROMETIDA, [p])}
-    cobrado = {r["IdPersonal"]: float(r["CobradoUSD"] or 0) for r in db.query(queries.SQL_COBRANZA_COBRADA, [p])}
+    # cobrado con safeguard de pagos (--max-cuota): pagos > tope en oportunidades NO
+    # corporativas se excluyen; las ventas corporativas (pago grande legítimo) no.
+    mc = queries.max_cuota_efectiva(args.max_cuota)
+    cobrado = {r["IdPersonal"]: float(r["CobradoUSD"] or 0) for r in db.query(queries.sql_cobranza_cobrada(mc), [p])}
+    anom = db.query_one(queries.sql_pagos_anomalos_periodo(mc), [p]) or {}
+    print(cli.nota_safeguard(mc, int(anom.get("N") or 0), float(anom.get("MontoUSD") or 0),
+                             f"matrículas de los últimos {p} días"), file=sys.stderr)
 
     rows = []
     for aid, info in ases.items():

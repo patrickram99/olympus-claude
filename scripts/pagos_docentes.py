@@ -7,7 +7,9 @@ dictado. La columna Monto (USD) sale VACÍA a propósito — la completa el usua
 
 Lógica:
   1. Módulo "finaliza este mes" = MAX(SesionHorario.Fecha) de sus sesiones de
-     clase (excluye la sesión de presentación) cae en [mes, mes+1).
+     clase (excluye la sesión de presentación) cae en [mes, mes+1). Con
+     --modulo se seleccionan módulos puntuales por su Codigo (adm.Modulo.Codigo)
+     sin importar el mes.
   2. Cursos padre vía EstructuraCurricularModulo → EstructuraCurricular →
      Producto; --desarrollador filtra por el encargado del curso
      (Producto.PersonalCreacion) y muestra solo los cursos de ese dev.
@@ -15,11 +17,17 @@ Lógica:
      síncronas, sin la presentación) + --async-horas (default 2, la sesión
      asincrónica estándar). Si las sesiones están registradas con duración
      cero (bug de carga conocido), estima 2h por sesión y marca con '*'.
+  4. 1 módulo = 1 pago SIEMPRE: el mismo Codigo de módulo puede existir como
+     varias filas de adm.Modulo (una instancia por curso padre), pero el
+     docente dicta y cobra una sola vez. Se emite UNA fila/ficha por Codigo,
+     con todos los cursos padre unidos y fechas min-max entre instancias.
 
 Uso:
   python scripts/pagos_docentes.py                              # mes actual, todos
   python scripts/pagos_docentes.py --desarrollador "Patrick"    # portafolio de un dev
   python scripts/pagos_docentes.py --mes 2026-06 --fmt fichas   # formato de fichas
+  python scripts/pagos_docentes.py --modulo imbtainplanconfin07261 --fmt fichas
+  python scripts/pagos_docentes.py --modulo imbtaincbm07261 imbtainlanmet05261
   python scripts/pagos_docentes.py --fmt csv -o pagos.csv
 """
 from __future__ import annotations
@@ -41,7 +49,8 @@ HORAS_SESION_ESTIMADA = 2  # h por sesión cuando la duración registrada es 0 (
 COLS = ["Docente", "Cursos", "CodigoModulo", "Modulo", "Horas",
         "FechaInicio", "FechaFin", "MontoUSD"]
 
-# Módulos activos cuya última sesión de clase (sin la presentación) cae en el mes.
+# Módulos activos con sus horas y fechas de dictado. El WHERE final se arma según
+# el modo: por mes de finalización (default) o por lista de códigos (--modulo).
 # La sesión de presentación es un evento de marketing previo al dictado: no cuenta
 # ni para horas ni para fechas.
 SQL_MODULOS = """
@@ -64,7 +73,7 @@ INNER JOIN (
   WHERE s.Estado = 1
   GROUP BY s.IdModulo
 ) agg ON agg.IdModulo = m.Id
-WHERE m.Estado = 1 AND agg.FechaFin >= ? AND agg.FechaFin < ?
+WHERE m.Estado = 1 AND {filtro}
 """
 
 # Cursos padre de cada módulo con su encargado (Producto.PersonalCreacion).
@@ -106,9 +115,21 @@ def rango_mes(mes: str) -> tuple[str, str]:
     return f"{mes}-01", sig.isoformat()
 
 
-def build_rows(mes: str, async_horas: float, desarrollador: str | None):
-    desde, hasta = rango_mes(mes)
-    modulos = db.query(SQL_MODULOS, [desde, hasta])
+def build_rows(mes: str, async_horas: float, desarrollador: str | None,
+               codigos_modulo: list[str] | None = None):
+    if codigos_modulo:
+        marcas = ", ".join("?" * len(codigos_modulo))
+        sql = SQL_MODULOS.format(filtro=f"m.Codigo IN ({marcas})")
+        modulos = db.query(sql, codigos_modulo)
+        hallados = {_fold((m["Codigo"] or "").strip()) for m in modulos}
+        faltantes = [c for c in codigos_modulo if _fold(c) not in hallados]
+        if faltantes:
+            print(f"AVISO: códigos de módulo no encontrados (o sin sesiones): "
+                  f"{', '.join(faltantes)}", file=sys.stderr)
+    else:
+        desde, hasta = rango_mes(mes)
+        sql = SQL_MODULOS.format(filtro="agg.FechaFin >= ? AND agg.FechaFin < ?")
+        modulos = db.query(sql, [desde, hasta])
     cursos = db.query(SQL_CURSOS)
 
     dev_num = desarrollador.isdigit() if desarrollador else False
@@ -118,9 +139,19 @@ def build_rows(mes: str, async_horas: float, desarrollador: str | None):
     for c in cursos:
         cmap.setdefault(int(c["IdModulo"]), []).append(c)
 
-    rows = []
+    # 1 módulo = 1 pago SIEMPRE: el mismo Codigo puede existir como varias filas
+    # de adm.Modulo (una instancia por curso padre), pero el docente dicta y
+    # cobra una sola vez. Se consolida por Codigo: cursos padre unidos, fechas
+    # min-max entre instancias y las horas de una instancia (si difieren entre
+    # instancias se avisa en stderr y se toma el máximo).
+    grupos: dict[str, list[dict]] = {}
     for mod in modulos:
-        padres = cmap.get(int(mod["Id"]), [])
+        key = _fold((mod["Codigo"] or "").strip()) or f"id:{mod['Id']}"
+        grupos.setdefault(key, []).append(mod)
+
+    rows = []
+    for insts in grupos.values():
+        padres = [c for m in insts for c in cmap.get(int(m["Id"]), [])]
         if desarrollador:
             padres = [c for c in padres
                       if (dev_num and str(c["DevId"]) == desarrollador)
@@ -128,24 +159,36 @@ def build_rows(mes: str, async_horas: float, desarrollador: str | None):
             if not padres:
                 continue
 
-        horas_vivo = float(mod["HorasVivo"] or 0)
-        sesiones = int(mod["SesionesVivo"] or 0)
-        estimado = horas_vivo == 0 and sesiones > 0
-        if estimado:
-            horas_vivo = HORAS_SESION_ESTIMADA * sesiones
-        horas = horas_vivo + async_horas
+        horas_insts = []
+        estimado = False
+        for m in insts:
+            hv = float(m["HorasVivo"] or 0)
+            sesiones = int(m["SesionesVivo"] or 0)
+            if hv == 0 and sesiones > 0:
+                hv = HORAS_SESION_ESTIMADA * sesiones
+                estimado = True
+            horas_insts.append(hv)
+        if len(set(horas_insts)) > 1:
+            print(f"AVISO: instancias de {(insts[0]['Codigo'] or '').strip()} con horas "
+                  f"distintas ({', '.join(f'{h:g}' for h in sorted(set(horas_insts)))}); "
+                  f"se usa el máximo.", file=sys.stderr)
+        horas = max(horas_insts) + async_horas
         horas_txt = f"{horas:g}" + ("*" if estimado else "")
 
+        docentes = sorted({(m["Docente"] or "").strip() for m in insts
+                           if (m["Docente"] or "").strip()})
         codigos = sorted({(c["Codigo"] or "").strip() or f"id:{c['ProductoId']}"
                           for c in padres})
+        inicios = [m["FechaInicio"] for m in insts if m["FechaInicio"] is not None]
+        fines = [m["FechaFin"] for m in insts if m["FechaFin"] is not None]
         rows.append({
-            "Docente": (mod["Docente"] or "").strip() or "(sin docente)",
+            "Docente": " / ".join(docentes) or "(sin docente)",
             "Cursos": " / ".join(codigos) or "(sin curso padre)",
-            "CodigoModulo": (mod["Codigo"] or "").strip(),
-            "Modulo": (mod["Nombre"] or "").strip(),
+            "CodigoModulo": (insts[0]["Codigo"] or "").strip(),
+            "Modulo": (insts[0]["Nombre"] or "").strip(),
             "Horas": horas_txt,
-            "FechaInicio": str(mod["FechaInicio"]),
-            "FechaFin": str(mod["FechaFin"]),
+            "FechaInicio": str(min(inicios)) if inicios else "",
+            "FechaFin": str(max(fines)) if fines else "",
             "MontoUSD": "",
         })
 
@@ -177,6 +220,10 @@ def main():
         description="Pagos a docentes: módulos que finalizan dictado en el mes, con horas y fechas (Monto en blanco).")
     ap.add_argument("--mes", type=mes_type, default=date.today().strftime("%Y-%m"),
                     help="Mes de finalización YYYY-MM (default: mes actual)")
+    ap.add_argument("--modulo", nargs="+", metavar="CODIGO",
+                    help="Uno o más códigos de módulo (adm.Modulo.Codigo, separados "
+                         "por espacio o coma). Selecciona esos módulos puntuales e "
+                         "ignora --mes.")
     ap.add_argument("--desarrollador",
                     help="Filtra por encargado del curso padre (Producto.PersonalCreacion): Id numérico o substring del nombre.")
     ap.add_argument("--async-horas", type=float, default=2.0,
@@ -185,13 +232,21 @@ def main():
     ap.add_argument("-o", "--output")
     args = ap.parse_args()
 
-    rows = build_rows(args.mes, args.async_horas, args.desarrollador)
+    codigos = None
+    if args.modulo:
+        codigos = [c.strip() for arg in args.modulo for c in arg.split(",") if c.strip()]
+
+    rows = build_rows(args.mes, args.async_horas, args.desarrollador, codigos)
 
     scope = f" · dev~'{args.desarrollador}'" if args.desarrollador else ""
-    print(f"\n>>> PAGOS A DOCENTES · módulos con última sesión en {args.mes}{scope} · "
+    ambito = (f"{len(codigos)} módulo(s) por código" if codigos
+              else f"módulos con última sesión en {args.mes}")
+    print(f"\n>>> PAGOS A DOCENTES · {ambito}{scope} · "
           f"horas = en vivo + {args.async_horas:g}h async\n", file=sys.stderr)
     if not rows:
-        print("Sin módulos que finalicen en ese mes con ese filtro.", file=sys.stderr)
+        msg = ("Ninguno de los códigos de módulo pedidos existe (o no tienen sesiones)."
+               if codigos else "Sin módulos que finalicen en ese mes con ese filtro.")
+        print(msg, file=sys.stderr)
         sys.exit(1)
     if any(r["Horas"].endswith("*") for r in rows):
         print("(*) Sesiones registradas con duración cero en Olympus; horas estimadas a "

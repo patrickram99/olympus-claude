@@ -39,6 +39,7 @@ def main():
     ap.add_argument("--comision-admin", type=float, help="Override comisión admin")
     ap.add_argument("--docente", type=float, help="Override costo docente USD")
     ap.add_argument("--usd-pen", type=float, help="Override tipo de cambio USD->PEN")
+    cli.add_max_cuota(ap)
     ap.add_argument("--moneda", choices=["usd", "pen"], default="usd",
                     help="Moneda de las columnas de plata (Costo/Ingreso/Margen). 'usd' (DEFAULT): "
                          "convierte de PEN a USD dividiendo por USD/PEN. 'pen': montos en soles. "
@@ -60,6 +61,11 @@ def main():
     # Lo calculamos una sola vez para amortizar IO.
     leads_tot = {r["IdPersonal"]: r["LeadsTotal"] for r in db.query(queries.SQL_LEADS_TOTAL_POR_ASESOR)}
 
+    # Safeguard de pagos (--max-cuota): mismo tope para todos los productos comparados;
+    # corporativos exentos. Se acumula lo excluido para reportarlo una sola vez.
+    mc = queries.max_cuota_efectiva(args.max_cuota)
+    n_anom, usd_anom = 0, 0.0
+
     # Los montos de pnl.* están en PEN. Con --moneda usd se dividen por USD/PEN.
     div = params.usd_pen if args.moneda == "usd" else 1.0
     suf = "USD" if args.moneda == "usd" else "PEN"
@@ -71,10 +77,13 @@ def main():
         prod = cli.resolver_producto(valor)
         pid = prod["Id"]
         codigo = prod["Codigo"] or f"(id interno {pid})"
-        kpis = db.query_one(queries.SQL_PRODUCT_KPIS, [pid, pid, pid, pid, pid, pid, pid])
+        kpis = db.query_one(queries.sql_product_kpis(mc), [pid, pid, pid, pid, pid, pid, pid])
         if not kpis or not kpis.get("TotalLeads"):
             missing.append(codigo)
             continue
+        anom = db.query_one(queries.sql_pagos_anomalos_producto(mc), [pid]) or {}
+        n_anom += int(anom.get("N") or 0)
+        usd_anom += float(anom.get("MontoUSD") or 0)
 
         leads_prod = {r["IdPersonal"]: r["LeadsProducto"] for r in db.query(queries.SQL_LEADS_PRODUCTO_POR_ASESOR, [pid])}
         fte = fte_equivalents(leads_prod, leads_tot)
@@ -107,6 +116,7 @@ def main():
 
     header = (
         f"\n>>> Comparando {len(rows)} productos · ingreso={args.ingreso} · moneda={args.moneda.upper()}\n"
+        f"{cli.nota_safeguard(mc, n_anom, usd_anom, 'pagos de los cursos comparados')}\n"
         f">>> Parámetros: salario={params.salario_base_pen} PEN · CPL=${params.cpl_usd} · "
         f"comAs={params.comision_asesor_pct*100:.0f}% · comAdm={params.comision_admin_pct*100:.0f}% · "
         f"docente=${params.docente_usd} · USD/PEN={params.usd_pen}\n"

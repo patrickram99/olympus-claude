@@ -32,6 +32,7 @@ Datetimes are local server time (Lima, UTC-5). `FechaCreacion` is creation, `Fec
 | `FechaCreacion` | datetime | When the lead entered the CRM. |
 | `Origen` | varchar | **Canal** de captación, NO la campaña. Valores reales: `Linkedin` (~99%), `Manual`, `Wordpress`, `FormularioWeb`, `NULL`. El nombre de campaña sólo existe para LinkedIn en `adm.LinkedIn_Lead.FormName` (ver §11). |
 | `CodigoLanzamiento` | varchar | Mirror of the product's launch code. |
+| `IdEmpresa` | int FK | → `adm.Empresa.IdEmpresa`. **Vacío en el 100% de las filas** (también `Persona.IdEmpresa`): NO sirve para detectar ventas corporativas — ver §3 `Observaciones` y P20. |
 
 Volume: ~211K rows total, ~210K active.
 
@@ -49,9 +50,11 @@ Each row is one change of state for one oportunidad. This is the most important 
 | `CantidadLlamadasContestadas` | int | **Cumulative count** for this Oportunidad up to and including this row. |
 | `CantidadLlamadasNoContestadas` | int | Same — cumulative. |
 | `FechaCreacion` | datetime | Timestamp of the change. |
+| `Observaciones` | varchar | Texto del sistema por transición ("Estado Inicial", "Cambio por ocurrencia Calificado"…). **Único marcador de venta corporativa**: `'Cambio por ocurrencia Corporativo'` (IdEstado 6) y `'Cambio corporativo por ocurrencia Convertido'` (IdEstado 3). Filtro: `Observaciones LIKE '%orporativo%'` (`lib.queries.sql_es_corporativo`). NO son las notas del asesor (esas están en `HistorialInteraccion.Detalle`). |
 | `Estado` | bit | Soft-delete flag. |
 
 Key derived patterns:
+- **Venta corporativa** = oportunidad con alguna fila `Observaciones LIKE '%orporativo%'`: una empresa inscribe 2–7 alumnos en UNA oportunidad (cuenta 1 matrícula), con un solo plan y un solo pago grande (1,500–4,200 USD). 86 oportunidades / 52 convertidas a 2026-10-02.
 - **Calls made by asesor X in period P** = sum over rows where `FechaCreacion ∈ P` and `IdPersonal = X` of `MAX(0, currentValue - LAG(currentValue) OVER (PARTITION BY IdOportunidad ORDER BY FechaCreacion, Id))`.
 - **Current state of a lead** = row with `MAX(FechaCreacion)` per `IdOportunidad`.
 - **Lead first assigned to asesor X** = row with `MIN(FechaCreacion)` per `(IdOportunidad, IdPersonal)`.
@@ -151,13 +154,13 @@ When a lead matriculates, one `CobranzaPlan` is created (the agreed amount + ins
 |---|---|---|
 | `Id` | int PK | |
 | `IdCobranzaPlan` | int FK | → `CobranzaPlan.Id` |
-| `Monto` | decimal | **Monto cobrado** en esta cuota. USD. |
+| `Monto` | decimal | **Monto cobrado** en esta cuota. USD. Una cuota individual nunca supera ~1,500 USD; una cuota corporativa (varios alumnos) llega a 4,200 USD. Un `Monto` mayor al tope en una oportunidad NO corporativa es error de registro (pago 2849: 48,960 contra plan de 460.80) — safeguard `lib.queries.sql_pago_valido`. |
 | `FechaPago` | datetime | |
 | `Estado` | bit | |
 
 Derived:
-- `MontoComprometido = SUM(CobranzaPlan.Total WHERE Estado=1)` (for matriculated oportunidades)
-- `MontoCobrado = SUM(CobranzaPago.Monto WHERE Estado=1)` (effective revenue received)
+- `MontoComprometido = SUM(CobranzaPlan.Total WHERE Estado=1)` (for matriculated oportunidades). Ojo: hay al menos un plan corrupto de 492,075 USD (op 111021) sin safeguard.
+- `MontoCobrado = SUM(CobranzaPago.Monto WHERE Estado=1 AND (Monto <= max_cuota OR oportunidad corporativa))` (effective revenue received; safeguard de pagos con corporativos exentos, P20)
 - `EfectividadCobranza = MontoCobrado / MontoComprometido` (usually 0.55 – 0.90)
 
 ## 8. Enums
@@ -303,8 +306,18 @@ respuestas nuevas a diario; `FechaCreacion` llega hasta hoy).
 | `RecomendacionEscala` | tinyint | **0-10. Ésta es la pregunta NPS** ("¿qué tan probable es que recomiendes…?"). |
 | `RecomendacionEscala` buckets | | Promotores 9-10 · Pasivos 7-8 · Detractores 0-6. **NPS = %Prom − %Det** (−100…+100). |
 | `DesempenoProfesor` | tinyint | Escala aparte (no NPS). |
+| `TemasExplorar` | nvarchar(max) | **Q14 "¿Qué temas o cursos deseas explorar?"** — texto libre, único campo de tema de interés POBLADO (desde 2026-05-26). ~30% ruido ("SN", "Ninguno", "Por ahora no"); `temas_interes.py` lo filtra. |
+| `ContactoAsesor` | nvarchar(50) | Q13 "¿Te gustaría que un asesor académico se ponga en contacto contigo?" — `"Sí"` / `"No, gracias"`. |
+| `RespuestasJson` | nvarchar(max) | Respuestas crudas + array `preguntas[]` `{clave, pregunta, orden, respuesta}` con el texto literal de las 16 preguntas. Algunas preguntas viven SOLO acá (`docenteLeePPT`, `docenteUsaVideos` no tienen columna). |
 | `Nombres`, `OpinionDocente`, `ContenidoTematico`, `Testimonio`, … | | Campos abiertos/categóricos de la encuesta. |
 | `Estado` | tinyint | 1 = activa. |
+
+**Campos de tema en inicial/intermedia — vacíos:** `EncuestaInicialRespuestas.TemaInteres` y
+`EncuestaIntermediaRespuestas.TemaSugerido` (ambas nvarchar(max)) existen pero están **vacíos**
+(verificado 2026-08-19): los formularios vigentes no incluyen la pregunta. `temas_interes.py`
+las soporta por si se agrega. **`adm.Modulo` NO tiene `IdArea`** (el único `IdArea` está en
+`dbo.Modulo`/`dbo.Area`, tablas legacy muertas de 1/10 filas); "área" siempre se infiere del
+nombre del producto (patrón `AREA_CASE` de `asesores_por_area.py`).
 
 ### Cadena módulo → curso → desarrollador
 No hay FK directa módulo↔producto. El camino:

@@ -8,6 +8,7 @@
 4. Break-even calculations
 5. Quadrant analysis for country prioritization
 6. Worked example: imbpepkeyacc05261
+7. Relaunch planning — TC final esperada y leads necesarios
 
 ---
 
@@ -104,7 +105,7 @@ Asesor B is the real winner — its 5% is much better established than A's 33%.
 - `matriculados` — sales closed
 - `fteEquivalentes` — from FTE attribution
 - `montoComprometidoUSD` — sum of `CobranzaPlan.Total`
-- `montoCobradoUSD` — sum of `CobranzaPago.Monto`
+- `montoCobradoUSD` — sum of `CobranzaPago.Monto` con safeguard de pagos: excluye pagos > `max_cuota_usd` (1,500) en oportunidades NO corporativas (errores de registro); las ventas corporativas (varios alumnos en una oportunidad, marca `'Corporativo'` en `HistorialEstado.Observaciones`) están exentas. Ver P20.
 
 **Costos en PEN**:
 ```
@@ -220,3 +221,56 @@ Si todos los matriculados cumplen el plan ($6,364.53 → 24,058 PEN):
 - Margen potencial: **+10,750 PEN** (45%)
 
 Use este ejemplo como ground truth para validar implementaciones del engine de sensibilidad.
+
+---
+
+## 7. Relaunch planning — TC final esperada y leads necesarios
+
+**Objetivo**: dimensionar cuántos leads captar para que el **relanzamiento** de un
+programa llegue a un objetivo de alumnos, usando el **lanzamiento anterior** como base.
+Protocolo de uso (qué preguntar al usuario y cuándo) en `SKILL.md` — aquí solo las fórmulas.
+
+**Inputs** (del lanzamiento anterior, vía `curso_report.py` + `funnel_transitions.py`):
+- Stock vivo por etapa: `reg`, `cal`, `pot`, `prom` (Registrado/Calificado/Potencial/Promesa)
+- `matric` — matriculados actuales, `leads` — leads totales, `procesados` — leads que salieron de Registrado
+- Tasas globales de transición (ventana default 90d): `t_reg` (Reg→Cal+), `t_cal` (Cal→Pot+), `t_pot` (Pot→Prom+), `t_prom` (Prom→Matric)
+
+**Matrículas esperadas del pipeline vivo** (cadena de transiciones):
+```
+esperadas_pipeline = prom × t_prom
+                   + pot  × t_pot × t_prom
+                   + cal  × t_cal × t_pot × t_prom
+                   + reg  × t_reg × t_cal × t_pot × t_prom
+```
+
+**Las dos tasas candidatas**:
+```
+tc_proc           = matric / procesados                      # conversión sobre lo ya procesado
+tc_final_esperada = (matric + esperadas_pipeline) / leads    # proyección de TC total al cierre
+```
+Si el lanzamiento anterior ya cerró (pipeline vivo = 0), `tc_final_esperada` colapsa a la TC final real.
+
+**Leads necesarios para el relanzamiento**:
+```
+leads_necesarios = ceil(alumnos_objetivo / tc_elegida)
+presupuesto_USD  = leads_necesarios × cplUSD          # solo si el usuario da CPL
+```
+
+**Caveats**:
+- `tc_proc` es optimista respecto a la TC final REAL del lanzamiento: asume que todo
+  lead captado se procesa, e históricamente una fracción del stock muere en
+  Registrado sin procesarse.
+- `tc_final_esperada` usa tasas GLOBALES de la empresa; si el curso convierte por
+  debajo del promedio (comparar su TC parcial contra la cadena global completa
+  `t_reg × t_cal × t_pot × t_prom`), preséntala como techo, no como punto.
+- El orden entre ambas tasas VARÍA por curso (en el worked example de abajo
+  `tc_final_esperada` > `tc_proc` porque las tasas globales superan al curso) —
+  no asumas cuál es la conservadora: calcula ambas y muestra el rango.
+- Reportar siempre el rango con ambas tasas, y contrastar `leads_necesarios` contra
+  la captación real del lanzamiento anterior para validar factibilidad.
+
+**Worked example (imbpepkeyacc08262, agosto 2026)**: stock vivo 1,527/331/59/23,
+`matric` = 24, `leads` = 6,207; tasas globales 80.0%/14.0%/12.9%/50.8% →
+`esperadas_pipeline` ≈ 30, `tc_final_esperada` = (24+30)/6,207 ≈ **0.87%**,
+`tc_proc` = **0.51%**. Para 40 alumnos: 40/0.0087 ≈ **4,600 leads** (TC final esperada)
+vs 40/0.0051 ≈ **7,850 leads** (TCProc).

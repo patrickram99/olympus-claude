@@ -23,6 +23,14 @@ Solo se incluyen productos con encargado válido: INNER JOIN a adm.Personal excl
 productos sin encargado (NULL) y los PersonalCreacion huérfanos (ids de prueba que
 no existen en adm.Personal, p.ej. 165 y 218).
 
+Safeguard de pagos (--max-cuota, default config.toml): un CobranzaPago.Monto mayor al
+tope en una oportunidad NO corporativa es un error de registro y se excluye del
+cobrado (lo excluido se reporta en stderr). Las ventas CORPORATIVAS (una empresa
+inscribe varios alumnos en una sola oportunidad; marca 'Corporativo' en
+HistorialEstado.Observaciones) están EXENTAS: ahí un pago de 1,500-4,200 USD es
+legítimo. La columna CorpVentana dice cuántas matrículas de la ventana son
+corporativas — cuentan 1 en MatricVentana aunque traigan varios alumnos.
+
 Uso:
   python scripts/portafolio_encargado.py
   python scripts/portafolio_encargado.py --desde 2026-01-01 --comp-desde 2026-04-01 --comp-hasta 2026-06-01
@@ -65,6 +73,7 @@ def main():
                     help="Mínimo de leads creados en la ventana para contar un producto como parte "
                          "del portafolio del período (default 20). Corta cohortes viejas que solo "
                          "captaron leads de goteo. Ignorado con --historico.")
+    cli.add_max_cuota(ap)
     ap.add_argument("--usd-pen", type=float, help="Override tipo de cambio USD->PEN (solo aplica con --moneda pen)")
     cli.add_moneda(ap)
     ap.add_argument("--fmt", choices=["table", "csv", "json"], default="table")
@@ -81,18 +90,29 @@ def main():
     lm = db.query(queries.SQL_LEADS_MATRIC_POR_PRODUCTO)
     matric = {r["P"]: r["Matric"] for r in lm}
     # 3+4. cobrado y comprometido — el ancla temporal depende de --base
+    # Safeguard --max-cuota (lib.queries.sql_pago_valido): pagos con Monto > tope en
+    # oportunidades NO corporativas son errores de registro y se excluyen del cobrado;
+    # en ventas corporativas (varios alumnos en un solo pago) el tope no aplica.
+    # 0 desactiva el filtro. El tope va como literal en el SQL (no altera los params).
+    mc = queries.max_cuota_efectiva(args.max_cuota)
     if args.base == "creacion":
         # Cohorte: toda la plata pertenece a las oportunidades CREADAS en la ventana,
         # sin importar cuándo se pagó/matriculó. Consistente con el portafolio y LeadsVentana.
-        cb = db.query(queries.SQL_COBRADO_COHORTE_POR_PRODUCTO, [args.comp_desde, args.comp_hasta])
+        cb = db.query(queries.sql_cobrado_cohorte_por_producto(mc), [args.comp_desde, args.comp_hasta])
+        anom = db.query(queries.sql_pagos_anomalos_cohorte(mc), [args.comp_desde, args.comp_hasta])
         win = db.query(queries.SQL_COMPROMETIDO_COHORTE_POR_PRODUCTO, [args.comp_desde, args.comp_hasta])
     else:
         # Evento/ventana: cobrado por fecha de pago (desde --desde), comprometido por
         # fecha de matrícula dentro de la ventana. --desde solo aplica en este modo.
-        cb = db.query(queries.SQL_COBRADO_DESDE_POR_PRODUCTO, [args.desde])
+        cb = db.query(queries.sql_cobrado_desde_por_producto(mc), [args.desde])
+        anom = db.query(queries.sql_pagos_anomalos_desde(mc), [args.desde])
         win = db.query(queries.SQL_COMPROMETIDO_VENTANA_POR_PRODUCTO, [args.comp_desde, args.comp_hasta])
+    n_anom = int(anom[0]["N"] or 0) if anom else 0
+    usd_anom = float(anom[0]["MontoUSD"] or 0) if anom else 0.0
     cobrado = {r["P"]: float(r["CobradoUSD"] or 0) for r in cb}
     matric_win = {r["P"]: r["MatricVentana"] for r in win}
+    # matrículas corporativas de la ventana (varios alumnos en una sola oportunidad)
+    corp_win = {r["P"]: int(r["CorpVentana"] or 0) for r in win}
     comp_win = {r["P"]: float(r["CompVentanaUSD"] or 0) for r in win}
     # 4b. leads CREADOS en la ventana (define la cartera activa junto con las ventas)
     lw = db.query(queries.SQL_LEADS_VENTANA_POR_PRODUCTO, [args.comp_desde, args.comp_hasta])
@@ -100,7 +120,8 @@ def main():
 
     # Acumular por encargado
     agg = defaultdict(lambda: {"Encargado": "", "ProdConVenta": 0, "ProdSinVenta": 0,
-                               "Productos": 0, "LeadsVentana": 0, "MatricVentana": 0, "TC": 0.0,
+                               "Productos": 0, "LeadsVentana": 0, "MatricVentana": 0,
+                               "CorpVentana": 0, "TC": 0.0,
                                "IngCobrado": 0.0, "IngCompVentana": 0.0})
     for pr in prods:
         pid = pr["Id"]
@@ -121,6 +142,7 @@ def main():
         a["Productos"] += 1
         a["LeadsVentana"] += lw_in
         a["MatricVentana"] += mw
+        a["CorpVentana"] += corp_win.get(pid, 0)
         a["IngCobrado"] += ing1
         a["IngCompVentana"] += ing2
         if mw > 0:
@@ -147,7 +169,7 @@ def main():
     if rows:
         total = {"Encargado": "TOTAL"}
         for k in ("ProdConVenta", "ProdSinVenta", "Productos", "LeadsVentana",
-                  "MatricVentana", "IngCobrado", "IngCompVentana"):
+                  "MatricVentana", "CorpVentana", "IngCobrado", "IngCompVentana"):
             total[k] = round(sum(r[k] for r in rows), 2)
         total["TC"] = round(100.0 * total["MatricVentana"] / total["LeadsVentana"], 2) if total["LeadsVentana"] else 0.0
         total["%Total"] = 100.0
@@ -170,10 +192,16 @@ def main():
                     f"(exclusivo). TC = proxy (numerador y denominador no son la misma cohorte).\n"
                     f">>> También se puede calcular por COHORTE con --base creacion "
                     f"(default; toda la plata anclada a la fecha de creación de la oportunidad).\n")
+    tot_corp = sum(r["CorpVentana"] for r in rows if r["Encargado"] != "TOTAL")
+    anom_txt = (cli.nota_safeguard(mc, n_anom, usd_anom, "pagos del período") + "\n"
+                f">>> Ventas corporativas: {tot_corp} matrícula(s) de la ventana son corporativas "
+                f"(una empresa inscribe varios alumnos en una sola oportunidad; cuentan 1 en "
+                f"MatricVentana — ver columna CorpVentana — y sus pagos grandes NO se excluyen).\n")
     print(
         f">>> Encargados con encargado válido (excluye NULL y huérfanos) · {n_personas} personas\n"
         f">>> Productos = {cartera}\n"
         f"{base_txt}"
+        f"{anom_txt}"
         f">>> Ingresos en {suf}{f' (USD/PEN={p.usd_pen})' if args.moneda == 'pen' else ''}. "
         f"Este reporte NO calcula rentabilidad/margen: "
         f"para eso usa producto_pnl.py / producto_compare.py por producto.\n",
@@ -181,7 +209,7 @@ def main():
     )
     output(rows, fmt=args.fmt, out_path=args.output,
            headers=["Encargado", "ProdConVenta", "ProdSinVenta", "Productos",
-                    "LeadsVentana", "MatricVentana", "TC",
+                    "LeadsVentana", "MatricVentana", "CorpVentana", "TC",
                     "IngCobrado", "%Total", "IngCompVentana"])
 
 

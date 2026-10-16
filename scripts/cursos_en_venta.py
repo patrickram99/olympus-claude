@@ -12,7 +12,9 @@ una ventana), esto lista SOLO los productos cuyo estado de catálogo es "En vent
 - Inscritos (Ins) = oportunidades cuyo estado vigente es Matriculado (3).
 - Perdidos = Perdido (7) + No calificado (2).
 - Ingresos = cohorte all-time del curso: comprometido = plan de las matriculadas;
-  cobrado = pagos reales. Moneda USD por defecto (--moneda pen para soles).
+  cobrado = pagos reales con safeguard --max-cuota (pagos > tope en oportunidades
+  NO corporativas = error de registro, excluidos y reportados en stderr; ventas
+  corporativas exentas). Moneda USD por defecto (--moneda pen para soles).
 
 Uso:
   python scripts/cursos_en_venta.py                          # tabla en pantalla
@@ -35,7 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from lib import cli, db
+from lib import cli, db, queries
 from lib.calc import CostParams
 from lib.format import output
 
@@ -82,7 +84,11 @@ WHERE cur.rn = 1
 GROUP BY op.IdProducto, cur.IdEstado
 """
 
-SQL_INGRESOS = """
+# Ingresos por producto. El cobrado aplica el safeguard de pagos en el ON del LEFT
+# JOIN (así un pago anómalo se descarta sin perder el plan comprometido); las
+# oportunidades corporativas están exentas (lib.queries.sql_pago_valido).
+def sql_ingresos(max_cuota: float | None = None) -> str:
+    return f"""
 SELECT q.IdProducto AS P,
   SUM(cp.Total) AS Compr,
   ISNULL(SUM(pg.Monto), 0) AS Cobr
@@ -95,15 +101,18 @@ FROM (
 ) q
 INNER JOIN adm.CobranzaPlan cp ON cp.IdOportunidad = q.IdOportunidad AND cp.Estado = 1
 LEFT JOIN adm.CobranzaPago pg ON pg.IdCobranzaPlan = cp.Id AND pg.Estado = 1
+  AND {queries.sql_pago_valido(max_cuota, pago="pg", id_oportunidad="q.IdOportunidad")}
 GROUP BY q.IdProducto
 """
 
 
-def build_rows(factor: float, excluir: str | None, desarrollador: str | None):
-    """factor: multiplicador sobre los montos USD de la BD (1.0=USD, usd_pen=PEN)."""
+def build_rows(factor: float, excluir: str | None, desarrollador: str | None,
+               max_cuota: float | None = None):
+    """factor: multiplicador sobre los montos USD de la BD (1.0=USD, usd_pen=PEN).
+    max_cuota: tope del safeguard de pagos (None = default config, 0 = sin safeguard)."""
     prods = db.query(SQL_PRODUCTOS, [EN_VENTA])
     funnel = db.query(SQL_FUNNEL, [EN_VENTA])
-    ingresos = db.query(SQL_INGRESOS, [EN_VENTA])
+    ingresos = db.query(sql_ingresos(max_cuota), [EN_VENTA])
 
     fmap: dict[int, dict[int, int]] = {}
     for r in funnel:
@@ -202,13 +211,17 @@ def main():
                     help='Regex (case-insensitive) para excluir por código+nombre. Default "mundialer". Usa "" para no excluir.')
     ap.add_argument("--usd-pen", type=float, help="Tipo de cambio USD->PEN (default: config.toml). Solo aplica con --moneda pen.")
     cli.add_moneda(ap)
+    cli.add_max_cuota(ap)
     ap.add_argument("--fmt", choices=["table", "csv", "json", "xlsx"], default="table")
     ap.add_argument("-o", "--output")
     args = ap.parse_args()
 
     usd_pen = args.usd_pen if args.usd_pen is not None else CostParams.from_env().usd_pen
     factor, suf = cli.factor_moneda(args.moneda, usd_pen)
-    rows = build_rows(factor, args.excluir or None, args.desarrollador)
+    mc = queries.max_cuota_efectiva(args.max_cuota)
+    rows = build_rows(factor, args.excluir or None, args.desarrollador, mc)
+    anom = db.query_one(queries.sql_pagos_anomalos_en_venta(mc), [EN_VENTA]) or {}
+    n_anom, usd_anom = int(anom.get("N") or 0), float(anom.get("MontoUSD") or 0)
 
     scope = f" · dev~'{args.desarrollador}'" if args.desarrollador else ""
     excl = f" · excluye /{args.excluir}/" if args.excluir else ""
@@ -218,6 +231,7 @@ def main():
     tot_cobr = sum(r["Cobrado"] for r in rows)
     cambio = f"  ·  USD/PEN={usd_pen}" if args.moneda == "pen" else ""
     print(f"\n>>> CURSOS EN VENTA (EstadoProducto=20){scope}{excl}  ·  moneda={suf}{cambio}", file=sys.stderr)
+    print(cli.nota_safeguard(mc, n_anom, usd_anom, "pagos de los cursos en venta"), file=sys.stderr)
     print(f">>> {len(rows)} cursos · Leads {tot_leads:,} · Inscritos {tot_ins:,} · "
           f"TC {tot_ins / tot_leads * 100:.2f}% · Comprometido {tot_compr:,.0f} {suf} · "
           f"Cobrado {tot_cobr:,.0f} {suf} ({tot_cobr / tot_compr * 100:.0f}%)\n" if tot_leads and tot_compr

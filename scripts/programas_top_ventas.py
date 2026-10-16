@@ -14,6 +14,9 @@ Por producto, en la ventana [--desde, --hasta) (hasta exclusivo):
 
 Incluye un análisis agregado de % cobrado y un guard contra ComprPEN corruptos
 (tickets implausibles por venta), que se marcan y se excluyen del agregado.
+El cobrado aplica además el safeguard --max-cuota (pagos > tope en oportunidades
+NO corporativas = error de registro, excluidos y reportados en stderr); las ventas
+corporativas (varios alumnos en una oportunidad, pago grande legítimo) están exentas.
 
 Uso:
   python scripts/programas_top_ventas.py
@@ -41,6 +44,7 @@ def main():
     ap.add_argument("--top", type=cli.top_type, default=25, help="Número de programas a mostrar")
     ap.add_argument("--usd-pen", type=float, help="Override tipo de cambio USD->PEN (solo aplica con --moneda pen)")
     cli.add_moneda(ap)
+    cli.add_max_cuota(ap)
     ap.add_argument("--max-usd-por-venta", type=float, default=5000.0,
                     help="Ticket comprometido/venta sobre el cual se marca el dato como sospechoso "
                          "y se excluye del agregado de %% cobrado")
@@ -52,7 +56,10 @@ def main():
     factor, suf = cli.factor_moneda(args.moneda, usd_pen)
     c_comp, c_cobr = f"Compr{suf}", f"Cobr{suf}"
 
-    raw = db.query(queries.SQL_PROGRAMAS_TOP_VENTAS, [args.desde, args.hasta])
+    mc = queries.max_cuota_efectiva(args.max_cuota)
+    raw = db.query(queries.sql_programas_top_ventas(mc), [args.desde, args.hasta])
+    anom = db.query_one(queries.sql_pagos_anomalos_ventas_ventana(mc), [args.desde, args.hasta]) or {}
+    n_anom, usd_anom = int(anom.get("N") or 0), float(anom.get("MontoUSD") or 0)
 
     rows = []
     for r in raw:
@@ -103,6 +110,7 @@ def main():
         "",
         f">>> Ventana: [{args.desde} -> {args.hasta})  ·  moneda={suf}{cambio}",
         f">>> Programas con ventas: {len(rows)}  ·  mostrando top {len(top)} por ventas",
+        cli.nota_safeguard(mc, n_anom, usd_anom, "pagos de las ventas de la ventana"),
         "",
         ">>> ANÁLISIS DE % COBRADO (top mostrado, excl. sospechosos):",
         f"     Comprometido: {tot_comp:>14,.0f} {suf}",

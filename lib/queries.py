@@ -6,7 +6,10 @@ Each function returns a SQL string with `?` placeholders (pyodbc parameter style
 Índice de secciones (en orden):
   1. Config y helpers ....... SALES_DATA_START, effective_ingreso_expr,
                               fecha_filter, sql_filtrar_asesor,
-                              matricula_evento, sql_llamadas_delta
+                              matricula_evento, sql_llamadas_delta,
+                              ventas corporativas + safeguard de pagos
+                              (sql_es_corporativo, sql_pago_valido,
+                              sql_pagos_anomalos*)
   2. Asesores ............... activos, leads, llamadas, matrículas, cobranza,
                               velocity, calls-by-hour, transiciones
   3. Países ................. leads y matrículas por país
@@ -99,6 +102,150 @@ def matricula_evento(alias: str = "he") -> str:
     return f"{alias}.Estado = 1 AND {alias}.IdEstado = 3"
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# Ventas CORPORATIVAS y safeguard de pagos.
+#
+# Una venta corporativa = una empresa inscribe a varios alumnos (2-7) en UNA sola
+# oportunidad, con un solo CobranzaPlan y un solo CobranzaPago grande (1,500-4,200
+# USD, con 20-30% de descuento). La BD NO las marca de forma estructurada:
+# Oportunidad.IdEmpresa y Persona.IdEmpresa están vacíos en el 100% de las filas
+# (verificado 2026-10-02, aunque adm.Empresa tenga 63 registros). El ÚNICO
+# marcador es el texto de HistorialEstado.Observaciones:
+#   'Cambio por ocurrencia Corporativo'            (IdEstado 6, promesa corporativa)
+#   'Cambio corporativo por ocurrencia Convertido' (IdEstado 3, cierre corporativo)
+# El detalle (razón social, RUC, participantes) vive solo en las notas del asesor
+# (adm.HistorialInteraccion.Detalle).
+#
+# Safeguard de pagos (--max-cuota, default config.toml [datos].max_cuota_usd): un
+# CobranzaPago.Monto mayor al tope en una oportunidad NO corporativa es un error de
+# registro (p.ej. pago 2849: 48,960 USD contra un plan de 460.80) y se EXCLUYE del
+# cobrado en TODOS los scripts que suman pagos. En oportunidades corporativas el
+# tope NO aplica: ahí el pago grande es legítimo (23 de los 24 pagos > 1,500 USD de
+# toda la base son corporativos; un tope absoluto sin esta excepción los perdía).
+# ──────────────────────────────────────────────────────────────────────────
+
+CORPORATIVO_LIKE = "%orporativo%"   # cubre 'Corporativo' y 'corporativo'
+
+MAX_CUOTA_USD = _config.get_float("datos", "max_cuota_usd", "MAX_CUOTA_USD", 1500.0)
+
+
+def sql_es_corporativo(id_oportunidad: str = "op.Id") -> str:
+    """
+    Predicado EXISTS: la oportunidad tiene marca corporativa en el historial.
+    `id_oportunidad` = expresión SQL con el Id de la oportunidad en el scope
+    exterior (op.Id, he.IdOportunidad, q.IdOportunidad, cp.IdOportunidad…).
+    Úsalo en WHERE / ON. Dentro de un agregado (SUM(CASE WHEN …)) SQL Server lo
+    rechaza (P18): ahí usa SQL_OPORTUNIDADES_CORPORATIVAS con un LEFT JOIN.
+    """
+    return (f"EXISTS (SELECT 1 FROM adm.HistorialEstado hc "
+            f"WHERE hc.IdOportunidad = {id_oportunidad} AND hc.Estado = 1 "
+            f"AND hc.Observaciones LIKE '{CORPORATIVO_LIKE}')")
+
+
+# Tabla derivada con los Ids de oportunidades corporativas, para LEFT JOIN cuando el
+# flag se necesita dentro de un agregado:
+#   LEFT JOIN {SQL_OPORTUNIDADES_CORPORATIVAS} corp ON corp.IdOportunidad = op.Id
+#   … COUNT(DISTINCT corp.IdOportunidad) AS Corporativas
+SQL_OPORTUNIDADES_CORPORATIVAS = (
+    "(SELECT DISTINCT hc.IdOportunidad FROM adm.HistorialEstado hc "
+    f"WHERE hc.Estado = 1 AND hc.Observaciones LIKE '{CORPORATIVO_LIKE}')"
+)
+
+
+def max_cuota_efectiva(max_cuota: float | None = None) -> float:
+    """
+    Normaliza el tope del safeguard: None → default de config.toml/.env; <= 0 → 0
+    (safeguard desactivado). Rechaza no-numéricos, NaN e inf porque el tope se
+    interpola como literal en el SQL (no como parámetro, para no alterar el orden
+    de los `?` de cada query).
+    """
+    import math
+    if max_cuota is None:
+        max_cuota = MAX_CUOTA_USD
+    try:
+        mc = float(max_cuota)
+    except (TypeError, ValueError):
+        raise ValueError(f"max_cuota debe ser numérico, recibido {max_cuota!r}")
+    if math.isnan(mc) or math.isinf(mc):
+        raise ValueError(f"max_cuota debe ser finito, recibido {max_cuota!r}")
+    return mc if mc > 0 else 0.0
+
+
+def sql_pago_valido(max_cuota: float | None = None, pago: str = "pago",
+                    id_oportunidad: str = "op.Id") -> str:
+    """
+    Predicado del safeguard de pagos para el WHERE/ON de TODA suma de
+    CobranzaPago.Monto: el pago cuenta si no supera el tope O la oportunidad es
+    corporativa. max_cuota None = default config; 0 = sin safeguard ('1=1').
+    `pago` = alias de adm.CobranzaPago; `id_oportunidad` = expresión con el Id de
+    la oportunidad dueña del pago (ver sql_es_corporativo).
+    """
+    mc = max_cuota_efectiva(max_cuota)
+    if mc == 0:
+        return "1=1"
+    return f"({pago}.Monto <= {mc:.2f} OR {sql_es_corporativo(id_oportunidad)})"
+
+
+def sql_pagos_anomalos(max_cuota: float | None = None, where: str = "1=1") -> str:
+    """
+    Cuenta y suma los pagos que el safeguard EXCLUYE (Monto > tope en oportunidad
+    NO corporativa) dentro de un scope. `where` = predicado adicional con alias
+    pago/cp/op y placeholders `?` (params en ese mismo orden). Con el safeguard
+    desactivado devuelve N=0. Cada script lo reporta en stderr para que lo
+    excluido sea visible (son pagos a corregir en la BD).
+    """
+    return f"""
+SELECT COUNT(*) AS N, ISNULL(SUM(pago.Monto), 0) AS MontoUSD
+FROM adm.CobranzaPago pago
+INNER JOIN adm.CobranzaPlan cp   ON cp.Id = pago.IdCobranzaPlan AND cp.Estado = 1
+INNER JOIN adm.Oportunidad op    ON op.Id = cp.IdOportunidad AND op.Estado = 1
+WHERE pago.Estado = 1 AND NOT {sql_pago_valido(max_cuota)} AND ({where})
+"""
+
+
+# Scopes de pagos anómalos que usan los scripts (mismo recorte que su cobrado):
+def sql_pagos_anomalos_producto(max_cuota: float | None = None) -> str:
+    """Scope de un producto (curso_report, producto_pnl, producto_compare). Params: IdProducto."""
+    return sql_pagos_anomalos(max_cuota, "op.IdProducto = ?")
+
+
+def sql_pagos_anomalos_en_venta(max_cuota: float | None = None) -> str:
+    """Scope de cursos_en_venta: productos en un estado de catálogo. Params: EstadoProductoTipoId."""
+    return sql_pagos_anomalos(
+        max_cuota,
+        "op.IdProducto IN (SELECT pr.Id FROM adm.Producto pr WHERE pr.Estado = 1 AND pr.EstadoProductoTipoId = ?)")
+
+
+def sql_pagos_anomalos_ventas_ventana(max_cuota: float | None = None) -> str:
+    """Scope de programas_top_ventas / programas_performance: oportunidades matriculadas en [desde, hasta). Params: desde, hasta."""
+    return sql_pagos_anomalos(
+        max_cuota,
+        f"op.Id IN (SELECT h.IdOportunidad FROM adm.HistorialEstado h WHERE {matricula_evento('h')} "
+        f"AND h.FechaCreacion >= ? AND h.FechaCreacion < ?)")
+
+
+def sql_pagos_anomalos_periodo(max_cuota: float | None = None, por_asesor: bool = False) -> str:
+    """
+    Scope de los reportes por asesor (--periodo N): oportunidades matriculadas en los
+    últimos N días. Params: periodo[, IdPersonal si por_asesor].
+    """
+    extra = " AND h.IdPersonal = ?" if por_asesor else ""
+    return sql_pagos_anomalos(
+        max_cuota,
+        f"op.Id IN (SELECT h.IdOportunidad FROM adm.HistorialEstado h WHERE {matricula_evento('h')} "
+        f"AND h.IdPersonal IS NOT NULL AND h.FechaCreacion >= DATEADD(day, -?, CAST(GETDATE() AS date)){extra})")
+
+
+def sql_pagos_anomalos_desde(max_cuota: float | None = None) -> str:
+    """Scope de portafolio_encargado --base evento: pagos desde una fecha. Params: desde."""
+    return sql_pagos_anomalos(max_cuota, "pago.FechaPago >= ?")
+
+
+def sql_pagos_anomalos_cohorte(max_cuota: float | None = None) -> str:
+    """Scope de portafolio_encargado --base creacion: oportunidades creadas en [desde, hasta). Params: desde, hasta."""
+    return sql_pagos_anomalos(max_cuota, "op.FechaCreacion >= ? AND op.FechaCreacion < ?")
+
+
 def sql_llamadas_delta(select_cols: str, where: str) -> str:
     """
     Subconsulta con el delta REAL de llamadas por fila de HistorialEstado.
@@ -186,16 +333,22 @@ INNER JOIN adm.CobranzaPlan cp ON cp.IdOportunidad = q.IdOportunidad AND cp.Esta
 GROUP BY q.IdPersonal
 """
 
-# Cobranza cobrada por asesor
-SQL_COBRANZA_COBRADA = f"""
+# Cobranza cobrada por asesor (con safeguard de pagos, ver sql_pago_valido).
+# Param: periodo (días). max_cuota None = default config; 0 = sin safeguard.
+def sql_cobranza_cobrada(max_cuota: float | None = None) -> str:
+    return f"""
 SELECT he.IdPersonal, SUM(pago.Monto) AS CobradoUSD
 FROM adm.HistorialEstado he
 INNER JOIN adm.CobranzaPlan cp ON cp.IdOportunidad = he.IdOportunidad AND cp.Estado = 1
 INNER JOIN adm.CobranzaPago pago ON pago.IdCobranzaPlan = cp.Id AND pago.Estado = 1
 WHERE {matricula_evento()} AND he.IdPersonal IS NOT NULL
   AND he.FechaCreacion >= DATEADD(day, -?, CAST(GETDATE() AS date))
+  AND {sql_pago_valido(max_cuota, id_oportunidad="he.IdOportunidad")}
 GROUP BY he.IdPersonal
 """
+
+
+SQL_COBRANZA_COBRADA = sql_cobranza_cobrada()
 
 # Tiempo a primer contacto (rn=2)
 SQL_VELOCITY = """
@@ -325,7 +478,10 @@ ORDER BY pr.Id DESC
 """
 
 # KPIs de un producto específico
-SQL_PRODUCT_KPIS = f"""
+# KPIs base de un producto. Params: IdProducto ×7 (en orden). MontoCobradoUSD aplica
+# el safeguard de pagos (sql_pago_valido): max_cuota None = default config; 0 = sin safeguard.
+def sql_product_kpis(max_cuota: float | None = None) -> str:
+    return f"""
 SELECT
   (SELECT COUNT(DISTINCT op.Id)
      FROM adm.Oportunidad op
@@ -347,9 +503,23 @@ SELECT
      FROM adm.CobranzaPago pago
      INNER JOIN adm.CobranzaPlan cp ON cp.Id = pago.IdCobranzaPlan
      INNER JOIN adm.Oportunidad o ON o.Id = cp.IdOportunidad
-     WHERE o.IdProducto = ? AND o.Estado = 1 AND cp.Estado = 1 AND pago.Estado = 1) AS MontoCobradoUSD,
+     WHERE o.IdProducto = ? AND o.Estado = 1 AND cp.Estado = 1 AND pago.Estado = 1
+       AND {sql_pago_valido(max_cuota, id_oportunidad="o.Id")}) AS MontoCobradoUSD,
   (SELECT pr.CostoBase FROM adm.Producto pr WHERE pr.Id = ?) AS CostoBaseUSD,
   (SELECT pr.Nombre FROM adm.Producto pr WHERE pr.Id = ?) AS Nombre
+"""
+
+
+SQL_PRODUCT_KPIS = sql_product_kpis()
+
+# Ventas corporativas de un producto: oportunidades matriculadas con marca
+# corporativa (cada una agrupa varios alumnos en un solo plan/pago). Param: IdProducto.
+SQL_CORPORATIVAS_POR_PRODUCTO = f"""
+SELECT COUNT(DISTINCT op.Id) AS Corporativas
+FROM adm.Oportunidad op
+WHERE op.Estado = 1 AND op.IdProducto = ?
+  AND EXISTS (SELECT 1 FROM adm.HistorialEstado h WHERE h.IdOportunidad = op.Id AND {matricula_evento('h')})
+  AND {sql_es_corporativo()}
 """
 
 # ────────────────────────────────────────────────────────────────────────
@@ -416,7 +586,9 @@ GROUP BY op.IdProducto
 
 # Cobrado por (asesor, producto) — sólo oportunidades que el asesor matriculó.
 # Params: IdPersonal, days.
-SQL_COBRADO_ASESOR_X_PRODUCTO = f"""
+# Cobrado por producto de un asesor (con safeguard de pagos). Params: IdPersonal, periodo.
+def sql_cobrado_asesor_x_producto(max_cuota: float | None = None) -> str:
+    return f"""
 SELECT op.IdProducto, SUM(pago.Monto) AS CobradoUSD
 FROM adm.HistorialEstado he
 INNER JOIN adm.Oportunidad op    ON op.Id = he.IdOportunidad AND op.Estado = 1
@@ -424,8 +596,12 @@ INNER JOIN adm.CobranzaPlan cp   ON cp.IdOportunidad = op.Id AND cp.Estado = 1
 INNER JOIN adm.CobranzaPago pago ON pago.IdCobranzaPlan = cp.Id AND pago.Estado = 1
 WHERE {matricula_evento()} AND he.IdPersonal = ?
   AND he.FechaCreacion >= DATEADD(day, -?, CAST(GETDATE() AS date))
+  AND {sql_pago_valido(max_cuota)}
 GROUP BY op.IdProducto
 """
+
+
+SQL_COBRADO_ASESOR_X_PRODUCTO = sql_cobrado_asesor_x_producto()
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -438,13 +614,15 @@ GROUP BY op.IdProducto
 #                     a estado 3 alguna vez (numerador limpio para la TC cohorte).
 #   - ComprometidoUSD = SUM(CobranzaPlan.Total) de las oportunidades vendidas
 #                       en la ventana (dedup por oportunidad).
-#   - CobradoUSD    = SUM(CobranzaPago.Monto) de esas mismas oportunidades.
+#   - CobradoUSD    = SUM(CobranzaPago.Monto) de esas mismas oportunidades, con el
+#                     safeguard de pagos (sql_pago_valido; corporativos exentos).
 #
 # Inline subqueries (no CTE) por compatibilidad con el MCP; el ORDER BY / TOP
 # se hace en el cliente. Params (pyodbc, en orden): desde, hasta (una sola vez;
-# el DECLARE los propaga a las 5 subconsultas).
+# el DECLARE los propaga a las 5 subconsultas). max_cuota None = default config.
 # ────────────────────────────────────────────────────────────────────────
-SQL_PROGRAMAS_TOP_VENTAS = f"""
+def sql_programas_top_ventas(max_cuota: float | None = None) -> str:
+    return f"""
 DECLARE @desde date = ?, @hasta date = ?;
 SELECT pr.Id,
   ISNULL(pr.CodigoLanzamiento, '') AS Codigo,
@@ -496,10 +674,14 @@ LEFT JOIN (
   ) q
   INNER JOIN adm.CobranzaPlan cp   ON cp.IdOportunidad = q.IdOportunidad AND cp.Estado = 1
   INNER JOIN adm.CobranzaPago pago ON pago.IdCobranzaPlan = cp.Id AND pago.Estado = 1
+  WHERE {sql_pago_valido(max_cuota, id_oportunidad="q.IdOportunidad")}
   GROUP BY q.IdProducto
 ) rp ON rp.IdProducto = pr.Id
 WHERE pr.Estado = 1
 """
+
+
+SQL_PROGRAMAS_TOP_VENTAS = sql_programas_top_ventas()
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -536,21 +718,27 @@ WHERE op.Estado = 1 AND op.FechaCreacion >= ? AND op.FechaCreacion < ?
 GROUP BY op.IdProducto
 """
 
-# Cobrado por producto desde una fecha. Param: fecha (YYYY-MM-DD).
-SQL_COBRADO_DESDE_POR_PRODUCTO = """
+# Cobrado por producto desde una fecha de pago, con safeguard de pagos
+# (corporativos exentos). Param: desde (YYYY-MM-DD). Lo excluido se cuenta con
+# sql_pagos_anomalos_desde (mismo scope).
+def sql_cobrado_desde_por_producto(max_cuota: float | None = None) -> str:
+    return f"""
 SELECT op.IdProducto AS P, SUM(pago.Monto) AS CobradoUSD
 FROM adm.CobranzaPago pago
 INNER JOIN adm.CobranzaPlan cp   ON cp.Id = pago.IdCobranzaPlan AND cp.Estado = 1
 INNER JOIN adm.Oportunidad op    ON op.Id = cp.IdOportunidad AND op.Estado = 1
-WHERE pago.Estado = 1 AND pago.FechaPago >= ?
+WHERE pago.Estado = 1 AND pago.FechaPago >= ? AND {sql_pago_valido(max_cuota)}
 GROUP BY op.IdProducto
 """
 
 # Comprometido por producto de matrículas cerradas en una ventana.
 # Params: ventana_desde, ventana_hasta (YYYY-MM-DD, hasta exclusivo).
+# CorpVentana = cuántas de esas matrículas son corporativas (varios alumnos en una
+# sola oportunidad: cuentan 1 en MatricVentana pero traen varios alumnos y un plan grande).
 SQL_COMPROMETIDO_VENTANA_POR_PRODUCTO = f"""
 SELECT op.IdProducto AS P,
   COUNT(DISTINCT op.Id) AS MatricVentana,
+  COUNT(DISTINCT corp.IdOportunidad) AS CorpVentana,
   SUM(cp.Total) AS CompVentanaUSD
 FROM adm.Oportunidad op
 INNER JOIN (
@@ -560,6 +748,7 @@ INNER JOIN (
   GROUP BY he.IdOportunidad
 ) m ON m.IdOportunidad = op.Id AND m.FMat >= ? AND m.FMat < ?
 INNER JOIN adm.CobranzaPlan cp ON cp.IdOportunidad = op.Id AND cp.Estado = 1
+LEFT JOIN {SQL_OPORTUNIDADES_CORPORATIVAS} corp ON corp.IdOportunidad = op.Id
 WHERE op.Estado = 1
 GROUP BY op.IdProducto
 """
@@ -569,13 +758,17 @@ GROUP BY op.IdProducto
 # toda la plata pertenece a la cohorte de oportunidades CREADAS en la ventana,
 # sin importar cuándo se pagó o se matriculó. Params: creacion_desde, creacion_hasta.
 
-# Cobrado = TODOS los pagos de oportunidades creadas en la ventana (cualquier fecha de pago).
-SQL_COBRADO_COHORTE_POR_PRODUCTO = """
+# Cobrado = TODOS los pagos de oportunidades creadas en la ventana (cualquier fecha de
+# pago), con safeguard de pagos (corporativos exentos). Params: desde, hasta. Lo
+# excluido se cuenta con sql_pagos_anomalos_cohorte (mismo scope).
+def sql_cobrado_cohorte_por_producto(max_cuota: float | None = None) -> str:
+    return f"""
 SELECT op.IdProducto AS P, SUM(pago.Monto) AS CobradoUSD
 FROM adm.CobranzaPago pago
 INNER JOIN adm.CobranzaPlan cp   ON cp.Id = pago.IdCobranzaPlan AND cp.Estado = 1
 INNER JOIN adm.Oportunidad op    ON op.Id = cp.IdOportunidad AND op.Estado = 1
 WHERE pago.Estado = 1 AND op.FechaCreacion >= ? AND op.FechaCreacion < ?
+  AND {sql_pago_valido(max_cuota)}
 GROUP BY op.IdProducto
 """
 
@@ -584,6 +777,7 @@ GROUP BY op.IdProducto
 SQL_COMPROMETIDO_COHORTE_POR_PRODUCTO = f"""
 SELECT op.IdProducto AS P,
   COUNT(DISTINCT op.Id) AS MatricVentana,
+  COUNT(DISTINCT corp.IdOportunidad) AS CorpVentana,
   SUM(cp.Total) AS CompVentanaUSD
 FROM adm.Oportunidad op
 INNER JOIN (
@@ -593,6 +787,7 @@ INNER JOIN (
   GROUP BY he.IdOportunidad
 ) m ON m.IdOportunidad = op.Id
 INNER JOIN adm.CobranzaPlan cp ON cp.IdOportunidad = op.Id AND cp.Estado = 1
+LEFT JOIN {SQL_OPORTUNIDADES_CORPORATIVAS} corp ON corp.IdOportunidad = op.Id
 WHERE op.Estado = 1 AND op.FechaCreacion >= ? AND op.FechaCreacion < ?
 GROUP BY op.IdProducto
 """

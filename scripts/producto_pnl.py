@@ -34,6 +34,7 @@ def main():
     ap.add_argument("--comision-admin", type=float, help="Override comisión admin")
     ap.add_argument("--docente", type=float, help="Pago docente en USD por curso (OBLIGATORIO: preguntar al usuario)")
     ap.add_argument("--usd-pen", type=float, help="Override tipo de cambio USD->PEN")
+    cli.add_max_cuota(ap)
     ap.add_argument("--moneda", choices=["usd", "pen"], default="usd",
                     help="Moneda de las columnas de plata del P&L. 'usd' (DEFAULT): convierte "
                          "los montos PEN a USD dividiendo por USD/PEN. 'pen': montos en soles. "
@@ -60,11 +61,15 @@ def main():
     prod = cli.resolver_producto(args.producto)
     pid, codigo = prod["Id"], prod["Codigo"] or f"(sin código, id interno {prod['Id']})"
 
-    # KPIs base del producto
-    kpis = db.query_one(queries.SQL_PRODUCT_KPIS, [pid, pid, pid, pid, pid, pid, pid])
+    # KPIs base del producto. El cobrado aplica el safeguard de pagos (--max-cuota):
+    # pagos > tope en oportunidades NO corporativas se excluyen; corporativos exentos.
+    mc = queries.max_cuota_efectiva(args.max_cuota)
+    kpis = db.query_one(queries.sql_product_kpis(mc), [pid, pid, pid, pid, pid, pid, pid])
     if not kpis or not kpis.get("TotalLeads"):
         print(f"Producto {codigo} no encontrado o sin leads.", file=sys.stderr)
         sys.exit(1)
+    anom = db.query_one(queries.sql_pagos_anomalos_producto(mc), [pid]) or {}
+    n_anom, usd_anom = int(anom.get("N") or 0), float(anom.get("MontoUSD") or 0)
 
     # FTE attribution
     leads_prod = {r["IdPersonal"]: r["LeadsProducto"] for r in db.query(queries.SQL_LEADS_PRODUCTO_POR_ASESOR, [pid])}
@@ -99,6 +104,7 @@ def main():
         f"comAs={params.comision_asesor_pct*100:.0f}% · comAdm={params.comision_admin_pct*100:.0f}% · "
         f"docente=${params.docente_usd} · USD/PEN={params.usd_pen}\n"
         f">>> Ingreso = {args.ingreso} · Moneda = {args.moneda.upper()}\n"
+        f"{cli.nota_safeguard(mc, n_anom, usd_anom, 'pagos del curso')}\n"
     )
     print(header, file=sys.stderr)
 

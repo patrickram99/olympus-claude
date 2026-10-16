@@ -88,7 +88,7 @@ olympus-crm-analytics/
 │   ├── calc.py               # Wilson LB, FTE attribution, sensibilidad
 │   ├── cli.py                # argparse compartido: --top acotado, iso_date, --desde con alias
 │   ├── queries.py            # SQL templates parametrizados (índice de secciones en el docstring)
-│   ├── forecast_gp.py        # forecast con Gaussian Processes (módulo puro)
+│   ├── forecast_ml.py        # forecast con propensión LightGBM (módulo puro)
 │   └── format.py             # output table/csv/json
 ├── scripts/                  # ejecutables CLI
 │   ├── pipeline_kpis.py
@@ -118,7 +118,7 @@ olympus-crm-analytics/
 ## Decisiones de producto registradas (PM, 2026-07-07)
 
 - **D2 — Alcance del MCP:** el server de empresa expone solo los **scripts curados** como tools; SQL ad-hoc (`execute_sql`) queda reservado al PM.
-- **D3 — Forecast:** capa/servicio aparte del núcleo (deps pesadas en `requirements-forecast.txt`); NO va en el MCP de empresa, se mantiene funcional en local.
+- **D3 — Forecast:** capa/servicio aparte del núcleo (deps en `requirements-forecast.txt`; desde 2026-08 es LightGBM, ya no torch/gpytorch); NO va en el MCP de empresa, se mantiene funcional en local.
 - **D4 — Parámetros de negocio:** centralizados en `config.toml` (dueño: PM).
 - **D5 — Moneda:** todo en **USD** por defecto; `--moneda pen` disponible en los reportes de dinero.
 - **D6 — Límites:** `--top` máx. 500 (los actuales están bien).
