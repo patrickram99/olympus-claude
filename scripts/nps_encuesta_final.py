@@ -32,7 +32,15 @@ Uso:
   python scripts/nps_encuesta_final.py --desde 2026-06-01    # sólo respuestas desde una fecha
   python scripts/nps_encuesta_final.py --min-resp 5          # oculta muestras < 5 respuestas
   python scripts/nps_encuesta_final.py --timeline --desde 2026-06-01 --hasta 2026-06-30  # timeline semanal de junio (todos)
+  python scripts/nps_encuesta_final.py --timeline mes --desarrollador Patrick --desde 2026-05-01  # NPS mensual (MoM) del portafolio de un dev
+  python scripts/nps_encuesta_final.py --nivel modulo --desarrollador 216   # módulos de un dev (Id o substring del nombre)
   python scripts/nps_encuesta_final.py --nivel modulo --fmt csv -o nps.csv
+
+--desarrollador acepta el Id de adm.Personal o un substring del nombre (sin
+distinguir acentos/mayúsculas). Si el texto matchea a más de una persona, el
+script lista los candidatos y sale con exit 2 para que se pase el Id exacto.
+--timeline agrega siempre la columna Δ (delta del NPS vs el período anterior;
+con --timeline mes es el MoM).
 
 Caveat: NPS con n chico es ruidoso (una sola respuesta mueve el número decenas de
 puntos). El script marca con '*' toda fila con menos de --min-resp respuestas
@@ -43,6 +51,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -92,6 +101,44 @@ def _nps(prom: int, det: int, n: int) -> float:
     return round(100.0 * prom / n - 100.0 * det / n, 1) if n else 0.0
 
 
+def _fold(s: str) -> str:
+    """minúsculas sin acentos, para comparar nombres."""
+    return "".join(c for c in unicodedata.normalize("NFKD", s or "")
+                   if not unicodedata.combining(c)).lower().strip()
+
+
+def _resolver_dev(texto: str) -> tuple[int, str]:
+    """--desarrollador → (Id, nombre). Id numérico o substring del nombre.
+    Sale con 1 si no hay match y con 2 si el texto es ambiguo."""
+    personas = db.query(
+        "SELECT Id, LTRIM(RTRIM(ISNULL(Nombres,'') + ' ' + ISNULL(Apellidos,''))) AS Nombre "
+        "FROM adm.Personal WHERE Estado = 1"
+    )
+    if texto.isdigit():
+        hits = [p for p in personas if int(p["Id"]) == int(texto)]
+    else:
+        t = _fold(texto)
+        hits = [p for p in personas if t in _fold(p["Nombre"])]
+    if not hits:
+        print(f"ERROR: ningún desarrollador en adm.Personal coincide con {texto!r}", file=sys.stderr)
+        sys.exit(1)
+    if len(hits) > 1:
+        print(f"ERROR: --desarrollador {texto!r} es ambiguo; pasa el Id exacto:", file=sys.stderr)
+        for p in hits:
+            print(f"  {p['Id']:>5}  {p['Nombre']}", file=sys.stderr)
+        sys.exit(2)
+    return int(hits[0]["Id"]), hits[0]["Nombre"]
+
+
+def _delta(rows: list[dict]) -> None:
+    """Agrega la columna Δ (NPS del período − NPS del anterior) in place."""
+    prev = None
+    for r in rows:
+        cur = r["_nps"]
+        r["Δ"] = "" if prev is None else f"{cur - prev:+.1f}"
+        prev = cur
+
+
 def _fetch(select_extra: str, join_extra: str, group_by: str, where: str, params: list) -> list[dict]:
     sql = f"""
     SELECT {select_extra}
@@ -125,6 +172,9 @@ def main():
                     help="Evolución del NPS en el tiempo (de TODAS las respuestas del filtro, agregadas). "
                          "Sin valor = semana. Ignora --nivel. Combínalo con --desde/--hasta (p.ej. junio: "
                          "--timeline --desde 2026-06-01 --hasta 2026-06-30).")
+    ap.add_argument("--desarrollador", metavar="ID|texto",
+                    help="Filtra el portafolio de un desarrollador (Producto.PersonalCreacion): "
+                         "Id de adm.Personal o substring del nombre. Aplica a todos los modos.")
     ap.add_argument("--desde", help="Respuestas con FechaCreacion >= YYYY-MM-DD")
     ap.add_argument("--hasta", help="Respuestas con FechaCreacion <= YYYY-MM-DD (inclusive)")
     ap.add_argument("--min-resp", type=int, default=5,
@@ -139,6 +189,13 @@ def main():
     hasta = _valid_date(args.hasta)
     where, params = _where(desde, hasta)
 
+    dev_id, dev_nombre = (None, None)
+    if args.desarrollador:
+        dev_id, dev_nombre = _resolver_dev(args.desarrollador)
+        where += " AND mm.IdDev = ?"
+        params = params + [dev_id]
+    dev_tag = f" · dev={dev_nombre} ({dev_id})" if dev_id else ""
+
     rows: list[dict] = []
 
     # --- Modo timeline: NPS agregado de TODAS las respuestas, por período ---
@@ -149,25 +206,29 @@ def main():
             "mes": "DATEFROMPARTS(YEAR(e.FechaCreacion), MONTH(e.FechaCreacion), 1)",
         }[args.timeline]
         etiqueta = {"dia": "Día", "semana": "Semana (lun)", "mes": "Mes"}[args.timeline]
+        join_mm = f"JOIN ({_MAPA_MOD_DEV}) mm ON mm.IdModulo = e.IdModulo" if dev_id else ""
         sql = (
             f"SELECT {period_sql} AS Periodo, COUNT(*) AS Resp, {_PROM} AS Prom, "
             f"{_PAS} AS Pas, {_DET} AS Det "
-            f"FROM adm.EncuestaFinalRespuestas e WHERE {where} "
+            f"FROM adm.EncuestaFinalRespuestas e {join_mm} WHERE {where} "
             f"GROUP BY {period_sql} ORDER BY 1"
         )
         for r in db.query(sql, params):
             n, prom, pas, det = int(r["Resp"]), int(r["Prom"]), int(r["Pas"]), int(r["Det"])
+            nps = _nps(prom, det, n)
             rows.append({
                 etiqueta: str(r["Periodo"])[:10],
                 "Resp": n, "Prom": prom, "Pas": pas, "Det": det,
-                "NPS": (f"{_nps(prom, det, n)}*" if n < args.min_resp and not args.ocultar_chicas
-                        else _nps(prom, det, n)),
+                "NPS": f"{nps}*" if n < args.min_resp and not args.ocultar_chicas else nps,
+                "_nps": nps,
                 "_chica": n < args.min_resp,
             })
         if args.ocultar_chicas:
             rows = [r for r in rows if not r["_chica"]]
+        _delta(rows)
         for r in rows:
             r.pop("_chica", None)
+            r.pop("_nps", None)
         # fila TOTAL del período
         if rows:
             tn = sum(r["Resp"] for r in rows)
@@ -253,15 +314,16 @@ def main():
             r["NPS"] = f"{r['NPS']}*"
 
     # fila TOTAL global (siempre sobre respuestas activas del filtro)
+    join_mm = f"JOIN ({_MAPA_MOD_DEV}) mm ON mm.IdModulo = e.IdModulo" if dev_id else ""
     tot = db.query(
         f"SELECT COUNT(*) AS Resp, {_PROM} AS Prom, {_PAS} AS Pas, {_DET} AS Det "
-        f"FROM adm.EncuestaFinalRespuestas e WHERE {where.replace('per.', 'e.')}",
+        f"FROM adm.EncuestaFinalRespuestas e {join_mm} WHERE {where}",
         params,
     )[0]
     tn, tprom, tpas, tdet = int(tot["Resp"]), int(tot["Prom"]), int(tot["Pas"]), int(tot["Det"])
     total_row = {k: "" for k in rows[0]} if rows else {}
     first_key = list(rows[0].keys())[0] if rows else "Desarrollador"
-    total_row[first_key] = "TOTAL (todas las respuestas)"
+    total_row[first_key] = f"TOTAL ({dev_nombre})" if dev_id else "TOTAL (todas las respuestas)"
     total_row.update({"Resp": tn, "Prom": tprom, "Pas": tpas, "Det": tdet, "NPS": _nps(tprom, tdet, tn)})
     if "Cod" in total_row:
         total_row["Cod"] = ""
