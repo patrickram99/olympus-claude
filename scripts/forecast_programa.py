@@ -112,28 +112,30 @@ WHERE cp.Estado = 1 AND op.IdProducto = ?
 # (goteos pre-campaña) y castigaba doble la TC — decisión 2026-08-24: cohorte
 # completa, contando SOLO leads maduros (los jóvenes aún pueden convertir y
 # no deben contar como fracasos).
+# Params: [base%, prod_id, madurez_dias]. Los lanzamientos del código base se
+# resuelven con IN sobre op.IdProducto (índice) y la primera matrícula va correlada
+# por IdOportunidad (OUTER APPLY) en vez del set all-time de HistorialEstado (P21).
 SQL_RELANZAMIENTOS = """
 SELECT COUNT(DISTINCT op.Id) AS Leads,
-       COUNT(DISTINCT w.IdOportunidad) AS Ventas,
-       COUNT(DISTINCT pr.Id) AS Lanzamientos
+       COUNT(DISTINCT CASE WHEN w.FMat IS NOT NULL THEN op.Id END) AS Ventas,
+       COUNT(DISTINCT op.IdProducto) AS Lanzamientos
 FROM adm.Oportunidad op
-INNER JOIN adm.Producto pr ON pr.Id = op.IdProducto AND pr.Estado = 1
-LEFT JOIN (SELECT IdOportunidad, MIN(FechaCreacion) AS FMat
-           FROM adm.HistorialEstado WHERE Estado = 1 AND IdEstado = 3
-           GROUP BY IdOportunidad) w ON w.IdOportunidad = op.Id
-WHERE op.Estado = 1 AND LOWER(ISNULL(pr.CodigoLanzamiento,'')) LIKE ?
-  AND pr.Id <> ?
+OUTER APPLY (SELECT MIN(hm.FechaCreacion) AS FMat FROM adm.HistorialEstado hm
+             WHERE hm.IdOportunidad = op.Id AND hm.Estado = 1 AND hm.IdEstado = 3) w
+WHERE op.Estado = 1
+  AND op.IdProducto IN (SELECT pr.Id FROM adm.Producto pr
+                        WHERE pr.Estado = 1 AND LOWER(ISNULL(pr.CodigoLanzamiento,'')) LIKE ?)
+  AND op.IdProducto <> ?
   AND op.FechaCreacion < DATEADD(day, -?, GETDATE())
 """
 
 # TC del producto objetivo sobre sus leads maduros
 SQL_TC_PRODUCTO = """
 SELECT COUNT(DISTINCT op.Id) AS Leads,
-       COUNT(DISTINCT w.IdOportunidad) AS Ventas
+       COUNT(DISTINCT CASE WHEN w.FMat IS NOT NULL THEN op.Id END) AS Ventas
 FROM adm.Oportunidad op
-LEFT JOIN (SELECT IdOportunidad, MIN(FechaCreacion) AS FMat
-           FROM adm.HistorialEstado WHERE Estado = 1 AND IdEstado = 3
-           GROUP BY IdOportunidad) w ON w.IdOportunidad = op.Id
+OUTER APPLY (SELECT MIN(hm.FechaCreacion) AS FMat FROM adm.HistorialEstado hm
+             WHERE hm.IdOportunidad = op.Id AND hm.Estado = 1 AND hm.IdEstado = 3) w
 WHERE op.Estado = 1 AND op.IdProducto = ?
   AND op.FechaCreacion < DATEADD(day, -?, GETDATE())
 """
@@ -155,12 +157,14 @@ GROUP BY q.IdEstado
 
 # TC agregada de la familia (fallback cuando el producto no tiene muestra propia)
 SQL_TC_FAMILIA = """
-SELECT COUNT(DISTINCT op.Id) AS Leads, COUNT(DISTINCT w.IdOportunidad) AS Ventas
+SELECT COUNT(DISTINCT op.Id) AS Leads,
+       COUNT(DISTINCT CASE WHEN w.FMat IS NOT NULL THEN op.Id END) AS Ventas
 FROM adm.Oportunidad op
-INNER JOIN adm.Producto pr ON pr.Id = op.IdProducto AND pr.Estado = 1
-LEFT JOIN (SELECT DISTINCT IdOportunidad FROM adm.HistorialEstado
-           WHERE IdEstado = 3 AND Estado = 1) w ON w.IdOportunidad = op.Id
-WHERE op.Estado = 1 AND LOWER(ISNULL(pr.CodigoLanzamiento,'')) LIKE ?
+OUTER APPLY (SELECT MIN(hm.FechaCreacion) AS FMat FROM adm.HistorialEstado hm
+             WHERE hm.IdOportunidad = op.Id AND hm.Estado = 1 AND hm.IdEstado = 3) w
+WHERE op.Estado = 1
+  AND op.IdProducto IN (SELECT pr.Id FROM adm.Producto pr
+                        WHERE pr.Estado = 1 AND LOWER(ISNULL(pr.CodigoLanzamiento,'')) LIKE ?)
   AND op.FechaCreacion < DATEADD(day, -?, GETDATE())
 """
 
@@ -239,9 +243,9 @@ INNER JOIN adm.Producto pr ON pr.Id = op.IdProducto AND pr.Estado = 1
 LEFT JOIN adm.PotencialCliente pc ON pc.Id = op.IdPotencialCliente AND pc.Estado = 1
 LEFT JOIN adm.Persona per ON per.Id = pc.IdPersona AND per.Estado = 1
 LEFT JOIN mdm.Pais pa ON pa.Id = per.IdPais
-LEFT JOIN (SELECT IdOportunidad, MIN(FechaCreacion) AS FMat
-           FROM adm.HistorialEstado WHERE Estado = 1 AND IdEstado = 3
-           GROUP BY IdOportunidad) w ON w.IdOportunidad = op.Id
+-- primera matrícula correlada por IdOportunidad (P21), NULL si no hay
+OUTER APPLY (SELECT MIN(hm.FechaCreacion) AS FMat FROM adm.HistorialEstado hm
+             WHERE hm.IdOportunidad = op.Id AND hm.Estado = 1 AND hm.IdEstado = 3) w
 OUTER APPLY (
   SELECT MAX(he.CantidadLlamadasContestadas)   AS LlamC,
          MAX(he.CantidadLlamadasNoContestadas) AS LlamNC,

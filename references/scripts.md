@@ -105,7 +105,7 @@ activas vs. cerradas y TC actual. Sin curso = global.
 Buscar cursos por nombre o código de lanzamiento (devuelve el `Codigo`, nunca el Id
 interno). Útil cuando el usuario da un nombre aproximado.
 
-### `cursos_en_venta.py [--desarrollador ID|texto] [--excluir REGEX] [--usd-pen N] [--max-cuota N] [--fmt table|csv|json|xlsx] [-o ruta]`
+### `cursos_en_venta.py [--desarrollador ID|texto] [--desde/--hasta YYYY-MM-DD] [--excluir REGEX] [--usd-pen N] [--max-cuota N] [--fmt table|csv|json|xlsx] [-o ruta]`
 **Cartera de cursos en estado "En venta"** (`Producto.EstadoProductoTipoId=20`) — los
 que HOY se comercializan, no cualquiera que haya vendido. Una fila por curso:
 - Funnel actual: `Reg/Cal/Pot/Prom` = stock vigente por etapa.
@@ -117,6 +117,11 @@ que HOY se comercializan, no cualquiera que haya vendido. Una fila por curso:
   exentos; lo excluido sobre toda la cartera en venta sale en stderr).
 - `--desarrollador`: filtra por encargado (`PersonalCreacion`), Id numérico o substring
   del nombre.
+- `--desde/--hasta`: **cohorte de leads** por `Oportunidad.FechaCreacion`, ventana
+  `[desde, hasta)`. Funnel, Ins, TC e ingresos pasan a ser solo de los leads creados en
+  la ventana (p. ej. `--desde 2026-10-01 --hasta 2026-11-01` = leads de octubre). La
+  lista de cursos sigue siendo la cartera "En venta"; sin flags = all-time. El conteo
+  de pagos anómalos del stderr sigue siendo sobre toda la cartera.
 - `--excluir`: regex case-insensitive sobre código+nombre para descartar paraguas de
   captación — **default `mundialer`** (excluye las campañas "Mundialero"); pasa
   `--excluir ""` para no excluir nada.
@@ -174,7 +179,7 @@ homogéneos; si el usuario da CPL/docente, pásalos. **Moneda por default USD**
 `--max-cuota N`: mismo safeguard de pagos para todos los productos comparados
 (corporativos exentos); lo excluido se acumula y se reporta una vez en stderr.
 
-### `portafolio_encargado.py [--base creacion|evento] [--desde 2026-01-01] [--comp-desde 2026-04-01] [--comp-hasta 2026-06-01] [--min-leads 20] [--historico] [--max-cuota N]`
+### `portafolio_encargado.py [--base creacion|evento] [--desde 2026-01-01] [--comp-desde 2026-04-01] [--comp-hasta 2026-06-01] [--min-leads 20] [--historico] [--reasignar DE:PREFIJO>A …] [--max-cuota N]`
 **Ingresos y estado actual del portafolio** por **persona de desarrollo / encargado del
 curso** (`Producto.PersonalCreacion`). **NO calcula rentabilidad/margen** — solo leads,
 matrículas, TC e ingresos (cobrado + comprometido, USD por defecto; `--moneda pen`
@@ -197,6 +202,16 @@ convierte). La rentabilidad se analiza por producto con `producto_pnl.py` /
 - `--historico` = portafolio histórico completo; `--min-leads 1` = todo lo que captó
   algún lead.
 - Excluye encargado NULL e ids huérfanos.
+- **`--reasignar DE:PREFIJO>A`** (repetible): simulación **solo en el reporte, la BD no
+  cambia** — los productos del encargado `DE` cuyo `CodigoLanzamiento` empieza por
+  `PREFIJO` se contabilizan en `A` (`*` = todos). `DE`/`A` por prefijo del nombre, sin
+  mayúsculas: `--reasignar "Patrick:imb>Fernanda"` mueve los `imb…` de Patrick a Fernanda
+  y le deja los `iesl…`. Lista en stderr cada producto movido con leads, matrículas,
+  cobrado y comprometido. Úsalo para "¿qué pasa si X le pasa sus cursos a Y?".
+- Sin scans completos de `HistorialEstado` (P21, 2026-10-26): matriculados y corporativos
+  se resuelven correlados por `IdOportunidad` (`EXISTS` / `OUTER APPLY
+  SQL_APPLY_ES_CORPORATIVO`) sobre la cohorte ya filtrada por fecha; corre limpio en
+  `SQLGUARD_MODE=strict` (~5 s).
 - El flag `--base creacion|evento` cambia el anclaje temporal de la plata — ver la
   sección "SIEMPRE: declarar la base temporal" en `SKILL.md`.
 - **`--max-cuota` (safeguard de pagos, default `config.toml` = 1,500 USD)**: un
@@ -336,3 +351,21 @@ sin él, un pago erróneo de 48,960 USD daba efectividad 100% a un curso cobrado
 ### `smoke_test.py`
 Carga los módulos y valida el worked example sin tocar la DB — útil antes de configurar
 `.env`.
+
+### `sql_check.py "<sql>" | -f archivo.sql | - | --hook [--allow-heavy]`
+Linter estático de SQL ad-hoc (`lib/sqlguard.py`, parser sqlglot). **No conecta a la BD.**
+Exit 0 = OK · 2 = bloqueado. Reglas:
+- **R1** solo `SELECT` (admite `DECLARE @x = ?;` previos); ni DML/DDL ni varios statements.
+- **R2** cada scope que lea una tabla grande (`HistorialEstado`, `Oportunidad`,
+  `HistorialInteraccion`, `CobranzaPlan`, `CobranzaPago`, `PotencialCliente`,
+  `LinkedIn_Lead`) necesita en ese mismo scope un predicado sobre columna sargable
+  (`Id`, FKs, fechas) vs literal / `?` / columna exterior / join a derivada ya filtrada.
+- **R3** si no se puede parsear, se bloquea.
+- `--hook`: lee el JSON de un hook PreToolUse por stdin y revisa `tool_input.query`;
+  es lo que ejecuta el hook de `~/.claude/settings.json` sobre `mcp__mssql__*`.
+- `--allow-heavy`: reporta pero no bloquea. Solo con autorización explícita del usuario.
+- Configuración en `config.toml [sqlguard]`: `enabled`, `mode` (`adhoc` exime a
+  `scripts/`; `strict` los audita), `slow_query_warn_s`, y los topes de sesión
+  `query_timeout_s` / `query_cost_limit` que aplica `lib/db_backends/mssql.py`
+  (pendientes de calibrar). Overrides por env: `SQLGUARD=off`, `SQLGUARD_MODE`,
+  `SQLGUARD_SLOW_S`, `DB_QUERY_TIMEOUT_S`, `DB_QUERY_COST_LIMIT`.

@@ -162,9 +162,11 @@ def test_safeguard_no_altera_los_placeholders():
 def test_comprometido_portafolio_expone_corpventana():
     for name in ("SQL_COMPROMETIDO_COHORTE_POR_PRODUCTO", "SQL_COMPROMETIDO_VENTANA_POR_PRODUCTO"):
         sql = getattr(queries, name)
-        assert "COUNT(DISTINCT corp.IdOportunidad) AS CorpVentana" in sql, name
-        # el flag va por LEFT JOIN, no por subquery dentro del agregado (P18)
-        assert "LEFT JOIN (SELECT DISTINCT hc.IdOportunidad" in sql, name
+        assert "COUNT(DISTINCT CASE WHEN corp.EsCorp = 1 THEN op.Id END) AS CorpVentana" in sql, name
+        # el flag va por OUTER APPLY correlado por IdOportunidad (P18: nada de EXISTS
+        # dentro del agregado; P21: nada de recorrer HistorialEstado entera)
+        assert queries.SQL_APPLY_ES_CORPORATIVO in sql, name
+        assert "LEFT JOIN (SELECT DISTINCT hc.IdOportunidad" not in sql, name
 
 
 def test_corporativas_por_producto_cuenta_solo_matriculadas():

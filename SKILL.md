@@ -19,7 +19,16 @@ Skill for analyzing the Olympus CRM (IMB Institute / IESL Institute sub-brand) o
 - The user asks for a one-off exploration ("show me leads from Brazil that mention Power BI").
 - A script exists but the user wants a variation that's not parameterized.
 
-Whenever you fall back to MCP, **read `references/pitfalls.md` first** — there are 19 specific bugs that the scripts already handle but raw SQL doesn't.
+Whenever you fall back to MCP, **read `references/pitfalls.md` first** — there are 20 specific bugs that the scripts already handle but raw SQL doesn't.
+
+**SQL ad-hoc = pasa por el sqlguard (middleware anti-scan, P21).** Antes de mandar
+SQL nuevo por MCP o por `lib.db.query` desde Python improvisado, valídalo con
+`python scripts/sql_check.py "<sql>"` (no toca la BD). Regla: el filtro por fecha /
+producto / oportunidad va **dentro del subquery que lee la tabla grande**, antes de
+`ROW_NUMBER()` / `GROUP BY`, nunca solo en el `WHERE` exterior. El hook PreToolUse
+sobre `mcp__mssql__*` y `lib.db.query` bloquean automáticamente lo que viole eso; si
+de verdad hace falta un scan completo, **pide autorización explícita al usuario**
+antes de usar `--allow-heavy` / `allow_heavy=True`.
 
 ## Available scripts
 
@@ -46,7 +55,7 @@ Run any of these from the skill root. All accept `-h/--help`. Default output is 
 | `curso_report.py <codigo\|id>` | **Reporte completo de UN curso**, **SIEMPRE all-time** (nunca "últimos N días"): ficha + captación + funnel actual + esfuerzo + ingresos. NO calcula P&L. |
 | `funnel_estado.py [codigo\|id]` | Estado ACTUAL del funnel: foto del stock por etapa vigente. Sin curso = global. |
 | `product_search.py "patrón"` | Buscar cursos por nombre o código (devuelve `Codigo`, nunca el Id interno). |
-| `cursos_en_venta.py [--desarrollador X] [--fmt xlsx]` | Cartera de cursos en estado "En venta" (catálogo `EstadoProductoTipoId=20`): funnel, inscritos, TC, TCProc, ingresos. Export Excel. |
+| `cursos_en_venta.py [--desarrollador X] [--desde/--hasta] [--fmt xlsx]` | Cartera de cursos en estado "En venta" (catálogo `EstadoProductoTipoId=20`): funnel, inscritos, TC, TCProc, ingresos. `--desde/--hasta` acota a la cohorte de leads creados en la ventana. Export Excel. |
 | `programas_top_ventas.py [--desde/--hasta]` | Ranking de programas por ventas en una ventana, con TC de cohorte e ingresos. |
 | `programas_performance.py [--periodo 60]` | Performance de ventana: TC + esfuerzo de llamadas + dinero + PerfScore 0-100. |
 | `cohorte_tc_programas.py [--desde]` | TC de cohorte del mismo programa mes a mes, a madurez equivalente: ¿dónde mejoró/empeoró la conversión? |
@@ -93,6 +102,7 @@ Run any of these from the skill root. All accept `-h/--help`. Default output is 
 | Script | Qué responde |
 |---|---|
 | `smoke_test.py` | Valida los módulos sin tocar la DB (pre-`.env`). |
+| `sql_check.py "<sql>" \| -f x.sql \| --hook` | **Linter de SQL ad-hoc (sqlguard)**: bloquea scans completos de tablas grandes y todo lo que no sea SELECT, sin tocar la DB. Es el mismo check que corre el hook PreToolUse del MCP mssql y `lib.db.query`. |
 
 ### Mapeo de pregunta del usuario → script
 
@@ -110,7 +120,7 @@ Run any of these from the skill root. All accept `-h/--help`. Default output is 
 | "¿Cómo es el funnel del asesor 81?" | `funnel_transitions.py --asesor 81` |
 | "Dame el reporte del curso X" / "¿Cómo va el curso X?" / "Todos los datos del curso imbpep…" | `curso_report.py <codigo>` (ficha + captación + funnel + esfuerzo + ingresos en una corrida; si quiere P&L/margen, además preguntar CPL y docente → `producto_pnl.py`) |
 | "¿En qué estado está el funnel del curso 400?" / "¿Dónde están atascados los leads?" / "¿Cuántos leads vivos quedan?" | `funnel_estado.py 400` |
-| "Dame un reporte de todos los cursos en venta" / "Cursos en venta del desarrollador X" / "Exporta a Excel los cursos en venta" | `cursos_en_venta.py` (`--desarrollador X`; `--fmt xlsx -o ruta.xlsx`). OJO: "en venta" = estado de catálogo, NO cualquier curso con ventas (para eso `programas_top_ventas.py`). |
+| "Dame un reporte de todos los cursos en venta" / "Cursos en venta del desarrollador X" / "Exporta a Excel los cursos en venta" / "…solo de leads creados en octubre" | `cursos_en_venta.py` (`--desarrollador X`; `--desde 2026-10-01 --hasta 2026-11-01` para la cohorte de leads de un mes; `--fmt xlsx -o ruta.xlsx`). OJO: "en venta" = estado de catálogo, NO cualquier curso con ventas (para eso `programas_top_ventas.py`). |
 | "¿En qué productos vende mejor el asesor 81?" / "¿Qué cursos son su fuerte?" | `asesor_x_producto.py 81 --periodo 90` |
 | "¿Cómo va el ramp-up de los asesores que entraron este año?" | `cohort_ramp.py --desde 2026-01-01` |
 | "¿Qué programas vendieron más en abril-mayo?" / "¿Cuánto se ha cobrado por curso?" | `programas_top_ventas.py --desde 2026-04-01 --hasta 2026-06-01 --top 25` |
@@ -306,7 +316,7 @@ If the validation prints a table of KPIs, setup is complete. If you get a connec
 
 ## Critical knowledge condensed
 
-These are real bugs from past sessions. The scripts already handle them; only relevant if you fall back to raw MCP. **Fuente canónica: `references/pitfalls.md`** (19 bugs con root cause + fix) — esto es el resumen; ante duda o conflicto, manda pitfalls.md.
+These are real bugs from past sessions. The scripts already handle them; only relevant if you fall back to raw MCP. **Fuente canónica: `references/pitfalls.md`** (20 bugs con root cause + fix) — esto es el resumen; ante duda o conflicto, manda pitfalls.md.
 
 ### Soft-delete is everywhere
 Filter `Estado = 1` on every joined table: `Oportunidad`, `HistorialEstado`, `Producto`, `Personal`, `CobranzaPlan`, `CobranzaPago`, `Persona`. Personal also needs `ISNULL(Cesado, 0) = 0`.
@@ -365,6 +375,23 @@ El costo docente ($1440) es por cohorte. **No lo cargues a productos con 0 matr�
 ### MCP CSV parsing — comma escape
 El MCP devuelve CSV sin quoting. Si un nombre tiene coma, el parseo se rompe. Defensa: `REPLACE(field, ',', '~~')` en SQL, des-escapar en cliente. (Los scripts usan pyodbc directo, no tienen este problema.)
 
+### SQL guard: el predicado selectivo va en el scope de la tabla grande (P21)
+`lib/sqlguard.py` revisa estáticamente (sqlglot, sin tocar la BD) todo SQL ad-hoc:
+cada scope (SELECT, subquery, CTE) que lea `HistorialEstado`, `Oportunidad`,
+`HistorialInteraccion`, `CobranzaPlan/Pago`, `PotencialCliente` o `LinkedIn_Lead`
+necesita **en ese mismo scope** un predicado sobre una columna sargable (`Id`, FKs,
+`FechaCreacion`, `FechaPago`) contra un literal, `?`, una columna exterior o un join a
+una tabla derivada ya filtrada. `Estado = 1`, `IdEstado = 3` u `Observaciones LIKE`
+no cuentan: recorren la tabla entera. Incidente 2026-10-19: un `ROW_NUMBER()` sobre
+toda HistorialEstado con el filtro de fecha en el scope exterior. Capas: (1) linter en
+`lib.db.query` (modo `adhoc`: exime a `scripts/`; `SQLGUARD_MODE=strict` audita
+también los scripts — 7 queries de `lib/queries.py` y varias inline en
+`cursos_en_venta`, `forecast_programa` y `cohorte_tc_programas` hacen scans all-time
+intencionales, inventariadas en `tests/test_sqlguard.py`); (3) `conn.timeout` +
+`SET QUERY_GOVERNOR_COST_LIMIT` al conectar (`config.toml [sqlguard]`, **pendiente de
+calibrar**); (5) hook PreToolUse en `~/.claude/settings.json` sobre `mcp__mssql__*`
+que corre `scripts/sql_check.py --hook` y bloquea con exit 2.
+
 ### MCP timeouts / "Rows affected: -1"
 Cuando el MCP devuelve "Rows affected: -1": (1) quita TOP+ORDER BY del outer, (2) baja filtros al subquery interno, (3) divide en queries más simples. CTEs (`WITH`) a veces fallan via MCP — usa subqueries inline.
 
@@ -405,7 +432,7 @@ Para el **agregado de un portafolio por encargado** hay `portafolio_encargado.py
 - `references/schema.md` — Tablas, columnas, FKs, soft-delete, enums. Lee antes de cualquier query nueva.
 - `references/queries.md` — 18 templates SQL probados. Para ad-hoc via MCP.
 - `references/calculations.md` — Wilson, FTE, sensibilidad, breakeven, BCG quadrants. Con worked example de imbpepkeyacc05261.
-- `references/pitfalls.md` — 19 bugs reales con root cause + fix. Fuente canónica del "Critical knowledge".
+- `references/pitfalls.md` — 20 bugs reales con root cause + fix. Fuente canónica del "Critical knowledge".
 - `references/postgres_migration.md` — Inventario T-SQL→PostgreSQL y pasos para la migración de proveedor.
 
 ## CLI conventions
@@ -435,5 +462,6 @@ Para el **agregado de un portafolio por encargado** hay `portafolio_encargado.py
 - No omitir la moneda al mezclar USD y PEN.
 - No olvidarse del soft-delete en JOINs.
 - No inventar números cuando el MCP falla — reformula la query y reintenta.
+- No mandar SQL ad-hoc sin pasarlo por `scripts/sql_check.py`; no usar `--allow-heavy` / `allow_heavy=True` sin autorización explícita del usuario.
 - No aproximar el P&L / margen a mano — siempre el valor exacto de `producto_pnl.py` o `producto_compare.py` (rentabilidad = solo por producto).
 - No mostrar el Id interno de un curso en tablas ni reportes — siempre su `CodigoLanzamiento`.

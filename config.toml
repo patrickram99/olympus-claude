@@ -26,3 +26,22 @@ max_cuota_usd = 1500.0
 # Moneda por defecto de TODOS los reportes de dinero (decisión PM 2026-07-07).
 # Cada script acepta --moneda pen para convertir con [costos].usd_pen.
 moneda = "usd"
+
+[sqlguard]
+# Middleware de queries (lib/sqlguard.py + lib/db.py + scripts/sql_check.py).
+# Incidente 2026-10-19: una query ad-hoc numeró toda adm.HistorialEstado con
+# ROW_NUMBER() porque el filtro de fecha quedó fuera del subquery.
+enabled = true
+# Capa 1 — linter estático. Modo:
+#   "adhoc"  (default): se aplica a SQL que NO viene de scripts/ de la skill
+#            (Python improvisado, MCP mssql vía hook). Los scripts curados pasan.
+#   "strict": se aplica también a los scripts (para auditarlos; las queries
+#            curadas que aún hacen scan completo están inventariadas en
+#            tests/test_sqlguard.py::KNOWN_HEAVY_CURATED y fallarían).
+mode = "adhoc"
+# Aviso en stderr con la duración cuando una query supera estos segundos.
+slow_query_warn_s = 5
+# Capa 3 — topes duros de sesión (lib/db_backends/mssql.py). 0 = desactivar.
+# PENDIENTE calibrar contra los scripts reales antes de confiar en ellos.
+query_timeout_s = 120      # pyodbc cancela la query pasado este tiempo
+query_cost_limit = 300     # SET QUERY_GOVERNOR_COST_LIMIT (costo estimado del optimizador)

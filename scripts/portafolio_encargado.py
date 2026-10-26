@@ -39,6 +39,7 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -73,6 +74,12 @@ def main():
                     help="Mínimo de leads creados en la ventana para contar un producto como parte "
                          "del portafolio del período (default 20). Corta cohortes viejas que solo "
                          "captaron leads de goteo. Ignorado con --historico.")
+    ap.add_argument("--reasignar", action="append", default=[], metavar="DE:PREFIJO>A",
+                    help="Simulación SOLO en el reporte (no toca la BD): mueve los productos del "
+                         "encargado DE cuyo CodigoLanzamiento empieza por PREFIJO al encargado A. "
+                         "DE y A se matchean por prefijo del nombre, sin mayúsculas "
+                         "(p.ej. 'Patrick:imb>Fernanda'). Repetible. PREFIJO '*' = todos. "
+                         "Los productos movidos se listan en stderr.")
     cli.add_max_cuota(ap)
     ap.add_argument("--usd-pen", type=float, help="Override tipo de cambio USD->PEN (solo aplica con --moneda pen)")
     cli.add_moneda(ap)
@@ -86,10 +93,7 @@ def main():
 
     # 1. productos con encargado válido (excluye NULL y huérfanos)
     prods = db.query(queries.SQL_PRODUCTOS_ENCARGADO)
-    # 2. matrículas por producto (para saber cuáles tuvieron venta)
-    lm = db.query(queries.SQL_LEADS_MATRIC_POR_PRODUCTO)
-    matric = {r["P"]: r["Matric"] for r in lm}
-    # 3+4. cobrado y comprometido — el ancla temporal depende de --base
+    # 2+3. (ProdConVenta sale de MatricVentana; no hace falta el agregado all-time.) cobrado y comprometido — el ancla temporal depende de --base
     # Safeguard --max-cuota (lib.queries.sql_pago_valido): pagos con Monto > tope en
     # oportunidades NO corporativas son errores de registro y se excluyen del cobrado;
     # en ventas corporativas (varios alumnos en un solo pago) el tope no aplica.
@@ -118,6 +122,24 @@ def main():
     lw = db.query(queries.SQL_LEADS_VENTANA_POR_PRODUCTO, [args.comp_desde, args.comp_hasta])
     leads_win = {r["P"]: r["LeadsVentana"] for r in lw}
 
+    # Reasignaciones simuladas (--reasignar DE:PREFIJO>A): se resuelven contra los
+    # nombres reales de adm.Personal; el Encargado del producto se sobreescribe solo
+    # en memoria. Sirve para "¿qué pasa si X le pasa sus cursos imb… a Y?".
+    reglas = []
+    nombres = {pr["EncargadoNombre"] for pr in prods if pr["EncargadoNombre"]}
+    for spec in args.reasignar:
+        m = re.fullmatch(r"\s*([^:>]+?)\s*:\s*([^>]*?)\s*>\s*(.+?)\s*", spec)
+        if not m:
+            sys.exit(f"--reasignar '{spec}': formato esperado DE:PREFIJO>A (p.ej. Patrick:imb>Fernanda)")
+        de, pref, a = m.groups()
+        src = [n for n in nombres if n.lower().startswith(de.lower())]
+        dst = [n for n in nombres if n.lower().startswith(a.lower())]
+        if len(src) != 1 or len(dst) != 1:
+            sys.exit(f"--reasignar '{spec}': DE y A deben identificar exactamente un encargado "
+                     f"(DE→{src or 'ninguno'}, A→{dst or 'ninguno'})")
+        reglas.append((src[0], "" if pref == "*" else pref.lower(), dst[0]))
+    movidos = []
+
     # Acumular por encargado
     agg = defaultdict(lambda: {"Encargado": "", "ProdConVenta": 0, "ProdSinVenta": 0,
                                "Productos": 0, "LeadsVentana": 0, "MatricVentana": 0,
@@ -137,8 +159,14 @@ def main():
         mw = matric_win.get(pid, 0)
         ing2 = comp_win.get(pid, 0.0) * factor
 
-        a = agg[pr["Encargado"]]
-        a["Encargado"] = pr["EncargadoNombre"] or f"id={pr['Encargado']}"
+        enc_nombre = pr["EncargadoNombre"] or f"id={pr['Encargado']}"
+        for de, pref, a_nom in reglas:
+            if enc_nombre == de and (pr["Codigo"] or "").lower().startswith(pref):
+                movidos.append((pr["Codigo"] or f"id:{pid}", de, a_nom, lw_in, mw, ing1, ing2))
+                enc_nombre = a_nom
+                break
+        a = agg[enc_nombre]
+        a["Encargado"] = enc_nombre
         a["Productos"] += 1
         a["LeadsVentana"] += lw_in
         a["MatricVentana"] += mw
@@ -197,6 +225,12 @@ def main():
                 f">>> Ventas corporativas: {tot_corp} matrícula(s) de la ventana son corporativas "
                 f"(una empresa inscribe varios alumnos en una sola oportunidad; cuentan 1 en "
                 f"MatricVentana — ver columna CorpVentana — y sus pagos grandes NO se excluyen).\n")
+    if reglas:
+        print(f">>> REASIGNACIÓN SIMULADA (solo en el reporte, la BD no cambia): "
+              f"{len(movidos)} producto(s) movido(s) por {len(reglas)} regla(s) --reasignar:", file=sys.stderr)
+        for cod, de, a_nom, lw_in, mw, ing1, ing2 in sorted(movidos, key=lambda m: -m[5]):
+            print(f"    {cod:<22} {de.split()[0]} -> {a_nom.split()[0]:<10} "
+                  f"leads={lw_in:>6,} matric={mw:>3} cobrado={ing1:>10,.2f} comp={ing2:>10,.2f}", file=sys.stderr)
     print(
         f">>> Encargados con encargado válido (excluye NULL y huérfanos) · {n_personas} personas\n"
         f">>> Productos = {cartera}\n"

@@ -143,12 +143,23 @@ def sql_es_corporativo(id_oportunidad: str = "op.Id") -> str:
 
 
 # Tabla derivada con los Ids de oportunidades corporativas, para LEFT JOIN cuando el
-# flag se necesita dentro de un agregado:
+# flag se necesita dentro de un agregado. OJO: recorre TODA HistorialEstado (LIKE sin
+# predicado sargable) — en agregados sobre un set ya filtrado usa SQL_APPLY_ES_CORPORATIVO:
 #   LEFT JOIN {SQL_OPORTUNIDADES_CORPORATIVAS} corp ON corp.IdOportunidad = op.Id
 #   … COUNT(DISTINCT corp.IdOportunidad) AS Corporativas
 SQL_OPORTUNIDADES_CORPORATIVAS = (
     "(SELECT DISTINCT hc.IdOportunidad FROM adm.HistorialEstado hc "
     f"WHERE hc.Estado = 1 AND hc.Observaciones LIKE '{CORPORATIVO_LIKE}')"
+)
+
+# Variante correlada para agregados (P18 + P21): OUTER APPLY {SQL_APPLY_ES_CORPORATIVO} corp
+# junto a un alias `op` de adm.Oportunidad ya filtrado; luego
+#   COUNT(DISTINCT CASE WHEN corp.EsCorp = 1 THEN op.Id END) AS Corporativas.
+# A diferencia de SQL_OPORTUNIDADES_CORPORATIVAS (que recorre TODA HistorialEstado
+# buscando el LIKE), esta busca solo por IdOportunidad de las filas del scope exterior.
+SQL_APPLY_ES_CORPORATIVO = (
+    "(SELECT TOP 1 1 AS EsCorp FROM adm.HistorialEstado hc "
+    f"WHERE hc.IdOportunidad = op.Id AND hc.Estado = 1 AND hc.Observaciones LIKE '{CORPORATIVO_LIKE}')"
 )
 
 
@@ -284,17 +295,24 @@ LEFT JOIN mdm.Pais pa ON pa.Id = p.IdPais
 WHERE p.Estado = 1 AND ISNULL(p.Cesado, 0) = 0 AND p.IdTipoJornada IN (31, 32)
 """
 
-# Leads asignados por asesor
+# Leads asignados por asesor = primera vez que el asesor tocó cada oportunidad
+# (fila más antigua del par oportunidad×asesor por FechaCreacion, Id) y esa primera
+# vez cae en el período. Antes se numeraba TODA HistorialEstado con ROW_NUMBER y se
+# filtraba la fecha afuera (P21); ahora el filtro de fecha va en el scope y "es la
+# primera" se resuelve con NOT EXISTS correlado por IdOportunidad (índice).
+# Param: periodo (días).
 SQL_LEADS_ASIGNADOS = """
-SELECT q.IdPersonal, COUNT(*) AS LeadsAsignados
-FROM (
-  SELECT he.IdPersonal, he.IdOportunidad, he.FechaCreacion,
-    ROW_NUMBER() OVER (PARTITION BY he.IdOportunidad, he.IdPersonal ORDER BY he.FechaCreacion, he.Id) AS rn
-  FROM adm.HistorialEstado he
-  WHERE he.Estado = 1 AND he.IdPersonal IS NOT NULL
-) q
-WHERE q.rn = 1 AND q.FechaCreacion >= DATEADD(day, -?, CAST(GETDATE() AS date))
-GROUP BY q.IdPersonal
+SELECT he.IdPersonal, COUNT(*) AS LeadsAsignados
+FROM adm.HistorialEstado he
+WHERE he.Estado = 1 AND he.IdPersonal IS NOT NULL
+  AND he.FechaCreacion >= DATEADD(day, -?, CAST(GETDATE() AS date))
+  AND NOT EXISTS (
+    SELECT 1 FROM adm.HistorialEstado h0
+    WHERE h0.IdOportunidad = he.IdOportunidad AND h0.IdPersonal = he.IdPersonal
+      AND h0.Estado = 1
+      AND (h0.FechaCreacion < he.FechaCreacion
+           OR (h0.FechaCreacion = he.FechaCreacion AND h0.Id < he.Id)))
+GROUP BY he.IdPersonal
 """
 
 # Llamadas por asesor (delta + días activos)
@@ -351,20 +369,29 @@ GROUP BY he.IdPersonal
 SQL_COBRANZA_COBRADA = sql_cobranza_cobrada()
 
 # Tiempo a primer contacto (rn=2)
+# Param: periodo (días). La cohorte de oportunidades del período se acota DENTRO
+# del subquery que lee HistorialEstado, antes del ROW_NUMBER (P21); rn es por
+# oportunidad y se calcula sobre todas sus filas, así que no cambia.
 SQL_VELOCITY = """
+DECLARE @periodo int = ?;
 SELECT op.Id AS IdOportunidad, fc.IdPersonal,
   DATEDIFF(minute, op.FechaCreacion, fc.PrimerTrabajo) AS Minutos
 FROM adm.Oportunidad op
 INNER JOIN (
   SELECT IdOportunidad, IdPersonal, FechaCreacion AS PrimerTrabajo
   FROM (
-    SELECT IdOportunidad, IdPersonal, FechaCreacion,
-      ROW_NUMBER() OVER (PARTITION BY IdOportunidad ORDER BY FechaCreacion, Id) AS rn
-    FROM adm.HistorialEstado WHERE Estado = 1
+    SELECT he.IdOportunidad, he.IdPersonal, he.FechaCreacion,
+      ROW_NUMBER() OVER (PARTITION BY he.IdOportunidad ORDER BY he.FechaCreacion, he.Id) AS rn
+    FROM adm.HistorialEstado he
+    INNER JOIN (
+      SELECT o.Id FROM adm.Oportunidad o
+      WHERE o.Estado = 1 AND o.FechaCreacion >= DATEADD(day, -@periodo, CAST(GETDATE() AS date))
+    ) c ON c.Id = he.IdOportunidad
+    WHERE he.Estado = 1
   ) z WHERE rn = 2
 ) fc ON fc.IdOportunidad = op.Id
 WHERE op.Estado = 1
-  AND op.FechaCreacion >= DATEADD(day, -?, CAST(GETDATE() AS date))
+  AND op.FechaCreacion >= DATEADD(day, -@periodo, CAST(GETDATE() AS date))
   AND DATEDIFF(minute, op.FechaCreacion, fc.PrimerTrabajo) BETWEEN 0 AND 525600
 """
 
@@ -398,29 +425,32 @@ GROUP BY q.IdPersonal, q.EstadoOrigen, q.EstadoDestino
 """
 
 # Leads por país (vía PotencialCliente). Param: filtro de nombre LIKE (pasar '%' para todos)
+# El tema se resuelve a un set de productos (IN sobre op.IdProducto, índice) en vez
+# de un join Producto×Oportunidad sin filtro sargable (P21).
 SQL_LEADS_POR_PAIS = """
 SELECT pa.Nombre AS Pais, COUNT(*) AS Leads
 FROM adm.Oportunidad op
-INNER JOIN adm.Producto pr        ON pr.Id  = op.IdProducto AND pr.Estado = 1
 INNER JOIN adm.PotencialCliente pc ON pc.Id = op.IdPotencialCliente
 INNER JOIN adm.Persona per         ON per.Id = pc.IdPersona
 INNER JOIN mdm.Pais pa             ON pa.Id  = per.IdPais
 WHERE op.Estado = 1
-  AND pr.Nombre LIKE ?
+  AND op.IdProducto IN (SELECT pr.Id FROM adm.Producto pr WHERE pr.Estado = 1 AND pr.Nombre LIKE ?)
 GROUP BY pa.Nombre
 """
 
 # Matriculados por país
+# Arranca en Oportunidad (acotada por producto) y la matrícula es un EXISTS
+# correlado por IdOportunidad — antes arrancaba en HistorialEstado entera.
 SQL_MATRIC_POR_PAIS = f"""
-SELECT pa.Nombre AS Pais, COUNT(DISTINCT h.IdOportunidad) AS Matriculados
-FROM adm.HistorialEstado h
-INNER JOIN adm.Oportunidad op       ON op.Id = h.IdOportunidad AND op.Estado = 1
-INNER JOIN adm.Producto pr          ON pr.Id = op.IdProducto AND pr.Estado = 1
+SELECT pa.Nombre AS Pais, COUNT(DISTINCT op.Id) AS Matriculados
+FROM adm.Oportunidad op
 INNER JOIN adm.PotencialCliente pc  ON pc.Id = op.IdPotencialCliente
 INNER JOIN adm.Persona per          ON per.Id = pc.IdPersona
 INNER JOIN mdm.Pais pa              ON pa.Id = per.IdPais
-WHERE {matricula_evento('h')}
-  AND pr.Nombre LIKE ?
+WHERE op.Estado = 1
+  AND op.IdProducto IN (SELECT pr.Id FROM adm.Producto pr WHERE pr.Estado = 1 AND pr.Nombre LIKE ?)
+  AND EXISTS (SELECT 1 FROM adm.HistorialEstado h
+              WHERE h.IdOportunidad = op.Id AND {matricula_evento('h')})
 GROUP BY pa.Nombre
 """
 
@@ -692,22 +722,12 @@ SQL_PROGRAMAS_TOP_VENTAS = sql_programas_top_ventas()
 
 # Productos activos con encargado válido (existe en adm.Personal).
 SQL_PRODUCTOS_ENCARGADO = """
-SELECT pr.Id, pr.Nombre, pr.PersonalCreacion AS Encargado,
+SELECT pr.Id, pr.Nombre, ISNULL(pr.CodigoLanzamiento, '') AS Codigo,
+  pr.PersonalCreacion AS Encargado,
   LTRIM(RTRIM(ISNULL(per.Nombres,'') + ' ' + ISNULL(per.Apellidos,''))) AS EncargadoNombre
 FROM adm.Producto pr
 INNER JOIN adm.Personal per ON per.Id = pr.PersonalCreacion
 WHERE pr.Estado = 1
-"""
-
-# Leads y matrículas totales por producto (all-time).
-SQL_LEADS_MATRIC_POR_PRODUCTO = """
-SELECT op.IdProducto AS P,
-  COUNT(DISTINCT op.Id) AS Leads,
-  COUNT(DISTINCT CASE WHEN he.IdEstado = 3 THEN he.IdOportunidad END) AS Matric
-FROM adm.Oportunidad op
-LEFT JOIN adm.HistorialEstado he ON he.IdOportunidad = op.Id AND he.Estado = 1
-WHERE op.Estado = 1
-GROUP BY op.IdProducto
 """
 
 # Leads (oportunidades CREADAS) por producto en una ventana. Params: desde, hasta (exclusivo).
@@ -736,20 +756,28 @@ GROUP BY op.IdProducto
 # CorpVentana = cuántas de esas matrículas son corporativas (varios alumnos en una
 # sola oportunidad: cuentan 1 en MatricVentana pero traen varios alumnos y un plan grande).
 SQL_COMPROMETIDO_VENTANA_POR_PRODUCTO = f"""
+DECLARE @desde datetime = ?, @hasta datetime = ?;
 SELECT op.IdProducto AS P,
   COUNT(DISTINCT op.Id) AS MatricVentana,
-  COUNT(DISTINCT corp.IdOportunidad) AS CorpVentana,
+  COUNT(DISTINCT CASE WHEN corp.EsCorp = 1 THEN op.Id END) AS CorpVentana,
   SUM(cp.Total) AS CompVentanaUSD
-FROM adm.Oportunidad op
-INNER JOIN (
-  SELECT he.IdOportunidad, MIN(he.FechaCreacion) AS FMat
+FROM (
+  -- Primera matrícula dentro de la ventana == hay fila de matrícula en la ventana
+  -- (índice por FechaCreacion) y ninguna anterior (NOT EXISTS correlado por
+  -- IdOportunidad). Equivale a MIN(FechaCreacion) en [desde, hasta) sin recorrer
+  -- toda HistorialEstado (P21).
+  SELECT he.IdOportunidad
   FROM adm.HistorialEstado he
   WHERE {matricula_evento()}
+    AND he.FechaCreacion >= @desde AND he.FechaCreacion < @hasta
+    AND NOT EXISTS (SELECT 1 FROM adm.HistorialEstado h0
+                    WHERE h0.IdOportunidad = he.IdOportunidad AND {matricula_evento('h0')}
+                      AND h0.FechaCreacion < @desde)
   GROUP BY he.IdOportunidad
-) m ON m.IdOportunidad = op.Id AND m.FMat >= ? AND m.FMat < ?
+) m
+INNER JOIN adm.Oportunidad op ON op.Id = m.IdOportunidad AND op.Estado = 1
 INNER JOIN adm.CobranzaPlan cp ON cp.IdOportunidad = op.Id AND cp.Estado = 1
-LEFT JOIN {SQL_OPORTUNIDADES_CORPORATIVAS} corp ON corp.IdOportunidad = op.Id
-WHERE op.Estado = 1
+OUTER APPLY {SQL_APPLY_ES_CORPORATIVO} corp
 GROUP BY op.IdProducto
 """
 
@@ -777,18 +805,14 @@ GROUP BY op.IdProducto
 SQL_COMPROMETIDO_COHORTE_POR_PRODUCTO = f"""
 SELECT op.IdProducto AS P,
   COUNT(DISTINCT op.Id) AS MatricVentana,
-  COUNT(DISTINCT corp.IdOportunidad) AS CorpVentana,
+  COUNT(DISTINCT CASE WHEN corp.EsCorp = 1 THEN op.Id END) AS CorpVentana,
   SUM(cp.Total) AS CompVentanaUSD
 FROM adm.Oportunidad op
-INNER JOIN (
-  SELECT he.IdOportunidad
-  FROM adm.HistorialEstado he
-  WHERE {matricula_evento()}
-  GROUP BY he.IdOportunidad
-) m ON m.IdOportunidad = op.Id
 INNER JOIN adm.CobranzaPlan cp ON cp.IdOportunidad = op.Id AND cp.Estado = 1
-LEFT JOIN {SQL_OPORTUNIDADES_CORPORATIVAS} corp ON corp.IdOportunidad = op.Id
+OUTER APPLY {SQL_APPLY_ES_CORPORATIVO} corp
 WHERE op.Estado = 1 AND op.FechaCreacion >= ? AND op.FechaCreacion < ?
+  AND EXISTS (SELECT 1 FROM adm.HistorialEstado he
+              WHERE he.IdOportunidad = op.Id AND {matricula_evento()})
 GROUP BY op.IdProducto
 """
 

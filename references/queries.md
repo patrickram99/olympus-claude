@@ -56,18 +56,23 @@ GROUP BY pr.PersonalCreacion, p.Nombres, p.Apellidos;
 
 ## 3. Leads asignados por asesor en período
 
-"Primera aparición de cada Oportunidad con ese IdPersonal" = lead asignado.
+"Primera aparición de cada Oportunidad con ese IdPersonal" = lead asignado. El filtro
+de fecha va en el scope de `HistorialEstado` y "es la primera" se resuelve con
+`NOT EXISTS` correlado por `IdOportunidad` (P21: nunca `ROW_NUMBER()` sobre toda la
+tabla con la fecha afuera — el hook lo bloquea).
 
 ```sql
-SELECT q.IdPersonal, COUNT(*) AS LeadsAsignados
-FROM (
-  SELECT he.IdPersonal, he.IdOportunidad, he.FechaCreacion,
-    ROW_NUMBER() OVER (PARTITION BY he.IdOportunidad, he.IdPersonal ORDER BY he.FechaCreacion, he.Id) AS rn
-  FROM adm.HistorialEstado he
-  WHERE he.Estado = 1 AND he.IdPersonal IS NOT NULL
-) q
-WHERE q.rn = 1 AND q.FechaCreacion >= DATEADD(day, -{periodo}, CAST(GETDATE() AS date))
-GROUP BY q.IdPersonal;
+SELECT he.IdPersonal, COUNT(*) AS LeadsAsignados
+FROM adm.HistorialEstado he
+WHERE he.Estado = 1 AND he.IdPersonal IS NOT NULL
+  AND he.FechaCreacion >= DATEADD(day, -{periodo}, CAST(GETDATE() AS date))
+  AND NOT EXISTS (
+    SELECT 1 FROM adm.HistorialEstado h0
+    WHERE h0.IdOportunidad = he.IdOportunidad AND h0.IdPersonal = he.IdPersonal
+      AND h0.Estado = 1
+      AND (h0.FechaCreacion < he.FechaCreacion
+           OR (h0.FechaCreacion = he.FechaCreacion AND h0.Id < he.Id)))
+GROUP BY he.IdPersonal;
 ```
 
 ## 4. Llamadas hechas por asesor (delta de contadores acumulativos)
@@ -97,6 +102,11 @@ GROUP BY q.IdPersonal;
 ```
 
 ## 5. Estado actual de cada lead, agregado por asesor
+
+**Scan completo por diseño** (stock actual de TODA la base): el hook del MCP lo
+bloquea tal cual. Acótalo siempre — `he.IdPersonal = {asesor}` o un
+`INNER JOIN (SELECT Id FROM adm.Oportunidad WHERE IdProducto = {producto_id}) c ON c.Id = he.IdOportunidad`
+dentro del subquery, antes del `ROW_NUMBER()` (como hace `SQL_FUNNEL_ESTADO_ACTUAL`).
 
 ```sql
 SELECT q.IdPersonal, q.IdEstado, COUNT(*) AS LeadsActuales
@@ -184,6 +194,9 @@ GROUP BY CAST(q.FechaCreacion AS date);
 
 **Don't use `CantidadLlamadas > 0`** — the first row already has counts. Use the second row by chronological order.
 
+La cohorte del período entra al subquery **antes** del `ROW_NUMBER()` (P21); rn es
+por oportunidad sobre todas sus filas, así que no cambia.
+
 ```sql
 SELECT op.Id AS IdOportunidad, fc.IdPersonal,
   DATEDIFF(minute, op.FechaCreacion, fc.PrimerTrabajo) AS Minutos
@@ -191,9 +204,14 @@ FROM adm.Oportunidad op
 INNER JOIN (
   SELECT IdOportunidad, IdPersonal, FechaCreacion AS PrimerTrabajo
   FROM (
-    SELECT IdOportunidad, IdPersonal, FechaCreacion,
-      ROW_NUMBER() OVER (PARTITION BY IdOportunidad ORDER BY FechaCreacion, Id) AS rn
-    FROM adm.HistorialEstado WHERE Estado = 1
+    SELECT he.IdOportunidad, he.IdPersonal, he.FechaCreacion,
+      ROW_NUMBER() OVER (PARTITION BY he.IdOportunidad ORDER BY he.FechaCreacion, he.Id) AS rn
+    FROM adm.HistorialEstado he
+    INNER JOIN (
+      SELECT o.Id FROM adm.Oportunidad o
+      WHERE o.Estado = 1 AND o.FechaCreacion >= DATEADD(day, -{periodo}, CAST(GETDATE() AS date))
+    ) c ON c.Id = he.IdOportunidad
+    WHERE he.Estado = 1
   ) z WHERE rn = 2
 ) fc ON fc.IdOportunidad = op.Id
 WHERE op.Estado = 1
@@ -225,15 +243,19 @@ Compute funnel as: `Reg → Cal+` = (transitions where origen=1, destino ∈ {4,
 
 ## 11. Leads por país (CRITICAL: vía PotencialCliente)
 
+El tema se resuelve a un set de productos con `IN` sobre `op.IdProducto` (índice);
+un `JOIN adm.Producto` con el `LIKE` en el `ON` es un join sin filtro sargable sobre
+`Oportunidad` (P21).
+
 ```sql
 SELECT pa.Nombre AS Pais, COUNT(*) AS Leads
 FROM adm.Oportunidad op
-INNER JOIN adm.Producto pr        ON pr.Id  = op.IdProducto AND pr.Estado = 1
 INNER JOIN adm.PotencialCliente pc ON pc.Id = op.IdPotencialCliente
 INNER JOIN adm.Persona per         ON per.Id = pc.IdPersona
 INNER JOIN mdm.Pais pa             ON pa.Id  = per.IdPais
 WHERE op.Estado = 1
-  AND (pr.Nombre LIKE '%antenimiento%' OR pr.Nombre LIKE '%inanzas%')  -- filtro de tema
+  AND op.IdProducto IN (SELECT pr.Id FROM adm.Producto pr WHERE pr.Estado = 1
+                        AND (pr.Nombre LIKE '%antenimiento%' OR pr.Nombre LIKE '%inanzas%'))  -- tema
 GROUP BY pa.Nombre;
 ```
 
@@ -241,16 +263,21 @@ Replace the topic filter with whatever subset of products you care about.
 
 ## 12. Matriculaciones por país
 
+Arranca en `Oportunidad` (acotada por producto); la matrícula es un `EXISTS`
+correlado por `IdOportunidad`, nunca un `FROM adm.HistorialEstado … WHERE IdEstado = 3`
+(recorre la tabla entera, P21).
+
 ```sql
-SELECT pa.Nombre AS Pais, COUNT(DISTINCT h.IdOportunidad) AS Matriculados
-FROM adm.HistorialEstado h
-INNER JOIN adm.Oportunidad op       ON op.Id = h.IdOportunidad AND op.Estado = 1
-INNER JOIN adm.Producto pr          ON pr.Id = op.IdProducto AND pr.Estado = 1
+SELECT pa.Nombre AS Pais, COUNT(DISTINCT op.Id) AS Matriculados
+FROM adm.Oportunidad op
 INNER JOIN adm.PotencialCliente pc  ON pc.Id = op.IdPotencialCliente
 INNER JOIN adm.Persona per          ON per.Id = pc.IdPersona
 INNER JOIN mdm.Pais pa              ON pa.Id = per.IdPais
-WHERE h.Estado = 1 AND h.IdEstado = 3
-  AND (pr.Nombre LIKE '%antenimiento%' OR pr.Nombre LIKE '%inanzas%')
+WHERE op.Estado = 1
+  AND op.IdProducto IN (SELECT pr.Id FROM adm.Producto pr WHERE pr.Estado = 1
+                        AND (pr.Nombre LIKE '%antenimiento%' OR pr.Nombre LIKE '%inanzas%'))
+  AND EXISTS (SELECT 1 FROM adm.HistorialEstado h
+              WHERE h.IdOportunidad = op.Id AND h.Estado = 1 AND h.IdEstado = 3)
 GROUP BY pa.Nombre;
 ```
 
@@ -394,8 +421,11 @@ If this composite query times out via the MCP, split into 5 separate queries and
 
 Compara el canal de captación (`Oportunidad.Origen`). Convertido = alcanzó estado
 Matriculado. **No** uses un subquery dentro del `SUM(CASE ...)` (error 130 — ver
-pitfall P18); usa `LEFT JOIN` a un set `DISTINCT` de won. Calcula Wilson LB en el
-cliente (muestras muy dispares). Prefiere `conversion_por_origen.py`.
+pitfall P18). Calcula Wilson LB en el cliente (muestras muy dispares). Prefiere
+`conversion_por_origen.py`. **Scan completo por diseño** (toda la base): el hook lo
+bloquea tal cual — acota `o.FechaCreacion >= '{desde}'` y resuelve el won con
+`OUTER APPLY (SELECT TOP 1 1 AS Won FROM adm.HistorialEstado h WHERE h.IdOportunidad = o.Id AND h.Estado = 1 AND h.IdEstado = 3) w`
+(correlado) en vez del `LEFT JOIN` a un set `DISTINCT` de toda `HistorialEstado`.
 
 ```sql
 SELECT ISNULL(o.Origen, '(NULL)') AS Origen,

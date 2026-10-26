@@ -113,6 +113,7 @@ olympus-crm-analytics/
 
 - El proveedor se elige con `DB_DIALECT` en `.env` (hoy `mssql`; `postgres` quedará habilitado con la migración). Lo específico de cada proveedor — driver, connection string, TLS/certificados — vive en `lib/db_backends/`, así el cambio de proveedor o de certificado no toca scripts ni queries.
 - `.env` nunca se versiona ni se empaqueta (está en `.gitignore`).
+- **Middleware anti-scan (`lib/sqlguard.py`)**: todo SQL ad-hoc (Python improvisado vía `lib.db.query`, o el MCP mssql vía hook PreToolUse de Claude Code) se valida estáticamente con sqlglot antes de ejecutarse: solo `SELECT`, y cada scope que lea una tabla grande debe filtrar por columna indexada en ese mismo scope. CLI: `python scripts/sql_check.py "<sql>"`. Los scripts curados de `scripts/` están exentos en modo `adhoc` (`config.toml [sqlguard]`). Capa extra: `conn.timeout` + `SET QUERY_GOVERNOR_COST_LIMIT` al conectar (pendiente de calibrar).
 - **Pendiente (D1, lo hará el PM) para el despliegue como MCP server de empresa:** crear una credencial de servicio **read-only** dedicada en la BD. Las credenciales son una capa aparte (`.env` + `lib/db_backends/`): cambiarlas no toca scripts ni queries.
 
 ## Decisiones de producto registradas (PM, 2026-07-07)

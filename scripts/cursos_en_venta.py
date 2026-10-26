@@ -23,6 +23,11 @@ Uso:
   python scripts/cursos_en_venta.py --fmt xlsx -o "C:/Users/patra/Downloads/cursos.xlsx"
   python scripts/cursos_en_venta.py --excluir ""             # NO excluir nada
   python scripts/cursos_en_venta.py --excluir "mundialer|titulab|generico"
+  python scripts/cursos_en_venta.py --desde 2026-10-01 --hasta 2026-11-01   # solo leads creados en octubre
+
+--desde/--hasta acotan la COHORTE de leads (Oportunidad.FechaCreacion, ventana
+[desde, hasta)): funnel, inscritos e ingresos pasan a ser solo de esos leads. La
+lista de cursos sigue siendo la cartera "En venta". Sin flags = all-time.
 
 Por default excluye las campañas "Mundialero" (regex `mundialer`), que no son
 cursos reales sino paraguas de captación.
@@ -71,33 +76,66 @@ LEFT JOIN adm.Personal per ON per.Id = pr.PersonalCreacion AND per.Estado = 1
 WHERE pr.Estado = 1 AND pr.EstadoProductoTipoId = ?
 """
 
+# Estado actual del funnel, all-time. Los productos "en venta" se resuelven con un
+# IN sobre op.IdProducto DENTRO del subquery, antes del ROW_NUMBER (P21): antes se
+# numeraba toda HistorialEstado y se filtraba el producto afuera. Params: [EN_VENTA].
 SQL_FUNNEL = """
-SELECT op.IdProducto AS P, cur.IdEstado, COUNT(*) AS N
+SELECT cur.IdProducto AS P, cur.IdEstado, COUNT(*) AS N
 FROM (
-  SELECT he.IdOportunidad, he.IdEstado,
+  SELECT he.IdOportunidad, he.IdEstado, op.IdProducto,
     ROW_NUMBER() OVER (PARTITION BY he.IdOportunidad ORDER BY he.FechaCreacion DESC, he.Id DESC) AS rn
-  FROM adm.HistorialEstado he WHERE he.Estado = 1
+  FROM adm.Oportunidad op
+  INNER JOIN adm.HistorialEstado he ON he.IdOportunidad = op.Id AND he.Estado = 1
+  WHERE op.Estado = 1
+    AND op.IdProducto IN (SELECT pr.Id FROM adm.Producto pr
+                          WHERE pr.Estado = 1 AND pr.EstadoProductoTipoId = ?)
 ) cur
-INNER JOIN adm.Oportunidad op ON op.Id = cur.IdOportunidad AND op.Estado = 1
-INNER JOIN adm.Producto pr ON pr.Id = op.IdProducto AND pr.Estado = 1 AND pr.EstadoProductoTipoId = ?
 WHERE cur.rn = 1
-GROUP BY op.IdProducto, cur.IdEstado
+GROUP BY cur.IdProducto, cur.IdEstado
+"""
+
+# Variante por cohorte de leads (--desde/--hasta sobre Oportunidad.FechaCreacion).
+# El filtro de fecha va DENTRO del subquery que lee HistorialEstado (sqlguard P21):
+# primero se acotan las oportunidades de la ventana y recién ahí se calcula el
+# último estado. Params: [desde, hasta, EN_VENTA].
+SQL_FUNNEL_VENTANA = """
+SELECT cur.IdProducto AS P, cur.IdEstado, COUNT(*) AS N
+FROM (
+  SELECT he.IdOportunidad, he.IdEstado, op.IdProducto,
+    ROW_NUMBER() OVER (PARTITION BY he.IdOportunidad ORDER BY he.FechaCreacion DESC, he.Id DESC) AS rn
+  FROM adm.Oportunidad op
+  INNER JOIN adm.HistorialEstado he ON he.IdOportunidad = op.Id AND he.Estado = 1
+  INNER JOIN adm.Producto pr ON pr.Id = op.IdProducto AND pr.Estado = 1
+  WHERE op.Estado = 1
+    AND op.FechaCreacion >= ? AND op.FechaCreacion < ?
+    AND pr.EstadoProductoTipoId = ?
+) cur
+WHERE cur.rn = 1
+GROUP BY cur.IdProducto, cur.IdEstado
 """
 
 # Ingresos por producto. El cobrado aplica el safeguard de pagos en el ON del LEFT
 # JOIN (así un pago anómalo se descarta sin perder el plan comprometido); las
 # oportunidades corporativas están exentas (lib.queries.sql_pago_valido).
-def sql_ingresos(max_cuota: float | None = None) -> str:
+def sql_ingresos(max_cuota: float | None = None, ventana: bool = False) -> str:
+    """ventana=True agrega el filtro de cohorte por Oportunidad.FechaCreacion
+    (params: [desde, hasta, EN_VENTA]); False = all-time (params: [EN_VENTA])."""
+    filtro = "AND op.FechaCreacion >= ? AND op.FechaCreacion < ?" if ventana else ""
     return f"""
 SELECT q.IdProducto AS P,
   SUM(cp.Total) AS Compr,
   ISNULL(SUM(pg.Monto), 0) AS Cobr
 FROM (
-  SELECT DISTINCT op.IdProducto, op.Id AS IdOportunidad
-  FROM adm.HistorialEstado h
-  INNER JOIN adm.Oportunidad op ON op.Id = h.IdOportunidad AND op.Estado = 1
-  INNER JOIN adm.Producto pr ON pr.Id = op.IdProducto AND pr.Estado = 1 AND pr.EstadoProductoTipoId = ?
-  WHERE h.Estado = 1 AND h.IdEstado = 3
+  -- Oportunidades matriculadas de los productos "en venta": arranca en Oportunidad
+  -- (cohorte opcional + IN por producto) y la matrícula es un EXISTS correlado
+  -- por IdOportunidad; antes arrancaba en HistorialEstado entera (P21).
+  SELECT op.IdProducto, op.Id AS IdOportunidad
+  FROM adm.Oportunidad op
+  WHERE op.Estado = 1 {filtro}
+    AND op.IdProducto IN (SELECT pr.Id FROM adm.Producto pr
+                          WHERE pr.Estado = 1 AND pr.EstadoProductoTipoId = ?)
+    AND EXISTS (SELECT 1 FROM adm.HistorialEstado h
+                WHERE h.IdOportunidad = op.Id AND h.Estado = 1 AND h.IdEstado = 3)
 ) q
 INNER JOIN adm.CobranzaPlan cp ON cp.IdOportunidad = q.IdOportunidad AND cp.Estado = 1
 LEFT JOIN adm.CobranzaPago pg ON pg.IdCobranzaPlan = cp.Id AND pg.Estado = 1
@@ -107,12 +145,22 @@ GROUP BY q.IdProducto
 
 
 def build_rows(factor: float, excluir: str | None, desarrollador: str | None,
-               max_cuota: float | None = None):
+               max_cuota: float | None = None,
+               desde: str | None = None, hasta: str | None = None):
     """factor: multiplicador sobre los montos USD de la BD (1.0=USD, usd_pen=PEN).
-    max_cuota: tope del safeguard de pagos (None = default config, 0 = sin safeguard)."""
+    max_cuota: tope del safeguard de pagos (None = default config, 0 = sin safeguard).
+    desde/hasta: cohorte de leads por Oportunidad.FechaCreacion, ventana ISO
+    [desde, hasta) — None = all-time. Los cursos listados siguen siendo los "En
+    venta"; un curso sin leads en la ventana sale con 0."""
     prods = db.query(SQL_PRODUCTOS, [EN_VENTA])
-    funnel = db.query(SQL_FUNNEL, [EN_VENTA])
-    ingresos = db.query(sql_ingresos(max_cuota), [EN_VENTA])
+    if desde or hasta:
+        desde = desde or "1900-01-01"
+        hasta = hasta or "2999-12-31"
+        funnel = db.query(SQL_FUNNEL_VENTANA, [desde, hasta, EN_VENTA])
+        ingresos = db.query(sql_ingresos(max_cuota, ventana=True), [desde, hasta, EN_VENTA])
+    else:
+        funnel = db.query(SQL_FUNNEL, [EN_VENTA])
+        ingresos = db.query(sql_ingresos(max_cuota), [EN_VENTA])
 
     fmap: dict[int, dict[int, int]] = {}
     for r in funnel:
@@ -209,6 +257,8 @@ def main():
     ap.add_argument("--desarrollador", help="Filtra por encargado del curso: Id numérico o texto del nombre (substring).")
     ap.add_argument("--excluir", default="mundialer",
                     help='Regex (case-insensitive) para excluir por código+nombre. Default "mundialer". Usa "" para no excluir.')
+    ap.add_argument("--desde", help="Cohorte: solo leads (Oportunidad.FechaCreacion) desde esta fecha ISO (inclusive).")
+    ap.add_argument("--hasta", help="Cohorte: solo leads creados antes de esta fecha ISO (exclusivo).")
     ap.add_argument("--usd-pen", type=float, help="Tipo de cambio USD->PEN (default: config.toml). Solo aplica con --moneda pen.")
     cli.add_moneda(ap)
     cli.add_max_cuota(ap)
@@ -219,11 +269,18 @@ def main():
     usd_pen = args.usd_pen if args.usd_pen is not None else CostParams.from_env().usd_pen
     factor, suf = cli.factor_moneda(args.moneda, usd_pen)
     mc = queries.max_cuota_efectiva(args.max_cuota)
-    rows = build_rows(factor, args.excluir or None, args.desarrollador, mc)
+    for nombre in ("desde", "hasta"):
+        val = getattr(args, nombre)
+        if val and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", val):
+            ap.error(f"--{nombre} debe ser YYYY-MM-DD (recibido: {val!r})")
+    rows = build_rows(factor, args.excluir or None, args.desarrollador, mc,
+                      args.desde, args.hasta)
     anom = db.query_one(queries.sql_pagos_anomalos_en_venta(mc), [EN_VENTA]) or {}
     n_anom, usd_anom = int(anom.get("N") or 0), float(anom.get("MontoUSD") or 0)
 
     scope = f" · dev~'{args.desarrollador}'" if args.desarrollador else ""
+    if args.desde or args.hasta:
+        scope += f" · cohorte leads [{args.desde or '…'}, {args.hasta or '…'})"
     excl = f" · excluye /{args.excluir}/" if args.excluir else ""
     tot_leads = sum(r["Leads"] for r in rows)
     tot_ins = sum(r["Ins"] for r in rows)
