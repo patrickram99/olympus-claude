@@ -6,14 +6,59 @@ conversión real en Olympus, por campaña. Con esto se generan reportes como el 
 
 ## Credenciales
 
-En el `.env` de la skill:
+### Dónde vive el token (fuente de verdad)
 
-- `LINKEDIN_ACCESS_TOKEN` — token OAuth del middleware de preventa. Vence (~60 días) y
-  el middleware lo va refrescando en su base Neon; **para renovarlo aquí**:
-  `node scripts/linkedin_token_sync.cjs` (lo copia fresco desde Neon, vía `LEADSYNC_DATABASE_URL`).
-- `LINKEDIN_API_VERSION` — versión mensual (`AAAAMM`). LinkedIn retira las de más de ~12
-  meses (error 426 NONEXISTENT_VERSION → subirla).
-- `LINKEDIN_AD_ACCOUNT_ID` — cuenta por defecto (517816687 = IESL PRUEBA). El token del
+El token de la Marketing API pertenece al proyecto **Agente de Ventas de IESL**
+(`C:\Users\patra\Work\IESL-AgenteVentas`). **No está en un archivo**: está en la base
+Postgres (Neon) de ese proyecto, tabla `linkedin_auth`, fila única `id = 1`:
+
+| Columna | Qué es |
+|---|---|
+| `access_token` | token de acceso (dura 60 días) |
+| `refresh_token` | token de renovación |
+| `expires_at`, `refresh_expires_at` | vencimientos |
+| `scopes` | `r_marketing_leadgen_automation`, `r_ads`, `r_ads_reporting` |
+| `ad_account_id`, `ad_account_name` | cuenta elegida en la app (517816687 = IESL INSTITUTE) |
+
+La conexión a esa base es `DATABASE_URL` del `.env.local` del proyecto. Ahí también están
+`LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET` y `LINKEDIN_API_VERSION` (credenciales de la
+app, no el token). La app renueva el token sola cuando faltan <24 h
+(`getValidAccessToken()` en `src/lib/linkedin/oauth.ts`); dentro del proyecto se usa esa
+función, nunca la columna directa.
+
+### Cómo se conecta la skill
+
+```
+node scripts/linkedin_token_sync.cjs
+```
+
+Lee `linkedin_auth` (id = 1) usando el `.env.local` del proyecto, revisa `expires_at` y copia
+el `access_token` vigente a `LINKEDIN_ACCESS_TOKEN` en el `.env` de la skill; también alinea
+`LINKEDIN_API_VERSION` con la del proyecto. Si el token **ya venció** y hay `refresh_token`,
+lo renueva (POST `https://www.linkedin.com/oauth/v2/accessToken`, `grant_type=refresh_token`
++ `client_id`/`client_secret`) y guarda el nuevo en la fila. Si no hay refresh token:
+reconectar en **Settings › LinkedIn** de la app. Correrlo ante cualquier 401/403 de
+`linkedin_ads.py`. Si el proyecto se mueve de carpeta: `AGENTE_VENTAS_DIR=<ruta>` en el `.env`.
+
+Llamadas a la API: base `https://api.linkedin.com/rest/` con headers
+`Authorization: Bearer <access_token>`, `LinkedIn-Version: <AAAAMM>`,
+`X-Restli-Protocol-Version: 2.0.0` (ya lo hace `linkedin_ads.py`; ejemplos reales en
+`src/lib/linkedin/leads.ts` del proyecto).
+
+**Reglas**
+
+- Nunca imprimir el token completo ni el client secret (respuesta, logs o archivos).
+- No borrar ni sobrescribir la fila de `linkedin_auth` salvo para guardar un token renovado:
+  la app en producción depende de ella.
+- La fuente anterior (middleware `testleadsync`, tabla `oauth_tokens`, `LEADSYNC_DATABASE_URL`)
+  quedó **obsoleta** desde 2026-11-18.
+
+### Variables en el `.env` de la skill
+
+- `LINKEDIN_ACCESS_TOKEN` — lo escribe el sync; no llenar a mano.
+- `LINKEDIN_API_VERSION` — versión mensual (`AAAAMM`), la alinea el sync (hoy 202610).
+  LinkedIn retira las de más de ~12 meses (error 426 NONEXISTENT_VERSION → subirla).
+- `LINKEDIN_AD_ACCOUNT_ID` — cuenta por defecto (517816687 = IESL INSTITUTE). El token del
   usuario conectado sirve para todas las cuentas a las que tenga acceso.
 
 ## Scripts

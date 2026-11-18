@@ -75,7 +75,7 @@ Run any of these from the skill root. All accept `-h/--help`. Default output is 
 | `paises_priority.py [--tema "regex"]` | Ranking de países con Wilson LB para un set de productos. |
 | `conversion_por_origen.py` | TC por origen del lead (Linkedin/Manual/Wordpress/FormularioWeb) con Wilson LB. Caveat de intención en `references/scripts.md`. |
 | `linkedin_campanas.py [--buscar X]` | Campañas de LinkedIn (`FormName`) con naming pattern decodificado. |
-| `linkedin_ads.py campaigns [--buscar X]` | Nombres reales y estado de campañas **vía LinkedIn Marketing API** (token en el `.env`; renovar con `node scripts/linkedin_token_sync.cjs`). |
+| `linkedin_ads.py campaigns [--buscar X]` | Nombres reales y estado de campañas **vía LinkedIn Marketing API** (el token vive en la tabla `linkedin_auth` de la base Neon del proyecto Agente de Ventas; traerlo/renovarlo con `node scripts/linkedin_token_sync.cjs` — detalle en `references/linkedin_ads.md`). |
 | `linkedin_ads.py spend [--days 45] [--prefix CODIGO]` | Gasto, impresiones, clicks, CTR y CPC por campaña (adAnalytics). `--prefix` = código marketing con el que EMPIEZAN campaña y formulario. |
 | `linkedin_ads.py pivot --by pais\|seniority\|funcion\|dispositivo\|creativo [--prefix CODIGO] [--campaign ID]` | Gasto, impresiones, CTR, **leads (oneClickLeads) y CPL por país / seniority / función / dispositivo / creativo** para las campañas del prefijo o una sola. País resuelto vía `/v2/geo`; seniority y función con el catálogo estándar de LinkedIn. |
 

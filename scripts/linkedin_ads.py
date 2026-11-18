@@ -3,11 +3,12 @@
 LinkedIn Marketing API: campañas y gasto de las cuentas publicitarias de IESL/IMB.
 
 Complementa a linkedin_campanas.py (que lee FormNames desde Olympus): este script va
-DIRECTO a la API de LinkedIn con el token del middleware de preventa, para nombres
-reales de campañas, estado, gasto, impresiones, clicks, CTR y CPC.
+DIRECTO a la API de LinkedIn con el token del proyecto Agente de Ventas (tabla
+linkedin_auth de su base Neon), para nombres reales de campañas, estado, gasto,
+impresiones, clicks, CTR y CPC.
 
 Credenciales (en el .env de la skill):
-  LINKEDIN_ACCESS_TOKEN   token OAuth (lo refresca scripts/linkedin_token_sync.cjs)
+  LINKEDIN_ACCESS_TOKEN   token OAuth (lo trae/renueva scripts/linkedin_token_sync.cjs)
   LINKEDIN_API_VERSION    version mensual activa (LinkedIn retira las de >12 meses)
   LINKEDIN_AD_ACCOUNT_ID  cuenta por defecto
 Si la API responde 401/expirado:  node scripts/linkedin_token_sync.cjs
@@ -51,7 +52,7 @@ def _headers() -> dict:
         sys.exit("Falta LINKEDIN_ACCESS_TOKEN en el .env — corre: node scripts/linkedin_token_sync.cjs")
     return {
         "Authorization": f"Bearer {token}",
-        "LinkedIn-Version": os.getenv("LINKEDIN_API_VERSION", "202608"),
+        "LinkedIn-Version": os.getenv("LINKEDIN_API_VERSION", "202610"),
         "X-Restli-Protocol-Version": "2.0.0",
     }
 
