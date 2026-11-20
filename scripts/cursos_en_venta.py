@@ -122,9 +122,16 @@ def sql_ingresos(max_cuota: float | None = None, ventana: bool = False) -> str:
     (params: [desde, hasta, EN_VENTA]); False = all-time (params: [EN_VENTA])."""
     filtro = "AND op.FechaCreacion >= ? AND op.FechaCreacion < ?" if ventana else ""
     return f"""
+SELECT x.P, SUM(x.Total) AS Compr, SUM(x.Cobr) AS Cobr
+FROM (
 SELECT q.IdProducto AS P,
-  SUM(cp.Total) AS Compr,
-  ISNULL(SUM(pg.Monto), 0) AS Cobr
+  cp.Total,
+  -- El cobrado se agrega POR PLAN en un subquery correlado: con un LEFT JOIN a
+  -- CobranzaPago, un plan con N pagos repetía cp.Total N veces e inflaba el
+  -- comprometido (fan-out).
+  ISNULL((SELECT SUM(pg.Monto) FROM adm.CobranzaPago pg
+          WHERE pg.IdCobranzaPlan = cp.Id AND pg.Estado = 1
+            AND {queries.sql_pago_valido(max_cuota, pago="pg", id_oportunidad="q.IdOportunidad")}), 0) AS Cobr
 FROM (
   -- Oportunidades matriculadas de los productos "en venta": arranca en Oportunidad
   -- (cohorte opcional + IN por producto) y la matrícula es un EXISTS correlado
@@ -138,9 +145,8 @@ FROM (
                 WHERE h.IdOportunidad = op.Id AND h.Estado = 1 AND h.IdEstado = 3)
 ) q
 INNER JOIN adm.CobranzaPlan cp ON cp.IdOportunidad = q.IdOportunidad AND cp.Estado = 1
-LEFT JOIN adm.CobranzaPago pg ON pg.IdCobranzaPlan = cp.Id AND pg.Estado = 1
-  AND {queries.sql_pago_valido(max_cuota, pago="pg", id_oportunidad="q.IdOportunidad")}
-GROUP BY q.IdProducto
+) x
+GROUP BY x.P
 """
 
 
